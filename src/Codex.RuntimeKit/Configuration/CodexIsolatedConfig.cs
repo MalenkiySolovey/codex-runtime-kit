@@ -8,7 +8,10 @@ public sealed record CodexIsolatedProviderRoute(
     bool? SupportsWebSockets = null, bool? SupportsStandaloneWebSearch = null,
     IReadOnlyDictionary<string, string>? QueryParams = null,
     IReadOnlyDictionary<string, string>? HttpHeaders = null,
-    IReadOnlyDictionary<string, string>? EnvHttpHeaders = null);
+    IReadOnlyDictionary<string, string>? EnvHttpHeaders = null)
+{
+    public CodexCredentialCommand? CredentialCommand { get; init; }
+}
 
 /// <summary>Configuration rendered into a caller-owned isolated Codex home.</summary>
 public sealed record CodexIsolatedConfig(
@@ -81,7 +84,14 @@ public sealed record CodexIsolatedConfig(
             lines.Add($"name = {TomlString(provider.Name)}");
             lines.Add($"base_url = {TomlString(provider.BaseUrl)}");
             lines.Add($"wire_api = {TomlString(string.IsNullOrWhiteSpace(provider.WireApi) ? "responses" : provider.WireApi)}");
-            lines.Add($"env_key = {TomlString(provider.ApiKeyEnvironmentVariable)}");
+            if (provider.CredentialCommand is null)
+            {
+                lines.Add($"env_key = {TomlString(provider.ApiKeyEnvironmentVariable)}");
+            }
+            else if (!string.IsNullOrWhiteSpace(provider.ApiKeyEnvironmentVariable))
+            {
+                throw new ArgumentException("Select one provider credential source.", nameof(options));
+            }
 
             if (provider.RequestMaxRetries is { } requestRetries)
             {
@@ -111,6 +121,10 @@ public sealed record CodexIsolatedConfig(
             AppendTomlMap(lines, $"model_providers.{provider.Id}.query_params", provider.QueryParams);
             AppendTomlMap(lines, $"model_providers.{provider.Id}.http_headers", provider.HttpHeaders);
             AppendTomlMap(lines, $"model_providers.{provider.Id}.env_http_headers", provider.EnvHttpHeaders);
+            if (provider.CredentialCommand is { } command)
+            {
+                CodexCredentialCommand.AppendToml(lines, provider.Id, command.ExecutablePath, command.Arguments, command.TimeoutMs);
+            }
         }
 
         return string.Join(Environment.NewLine, lines) + Environment.NewLine;

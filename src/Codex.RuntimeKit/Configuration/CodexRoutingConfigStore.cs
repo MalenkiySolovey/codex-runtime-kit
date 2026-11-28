@@ -1013,9 +1013,6 @@ public sealed partial class CodexRoutingConfigStore : ICodexRoutingConfigStore
         var escapedName = TomlEscape(b.Name);
         var escapedBaseUrl = TomlEscape(b.BaseUrl);
         var escapedWireApi = TomlEscape(b.WireApi);
-        var escapedCmd = TomlEscape(b.BrokerCommand);
-
-        var formattedArgs = string.Join(", ", b.BrokerArgs.Select(a => $"\"{TomlEscape(a)}\""));
 
         var lines = new List<string>
         {
@@ -1085,11 +1082,7 @@ public sealed partial class CodexRoutingConfigStore : ICodexRoutingConfigStore
             }
         }
 
-        lines.Add(string.Empty);
-        lines.Add($"[model_providers.{b.ProviderId}.auth]");
-        lines.Add($"command = \"{escapedCmd}\"");
-        lines.Add($"args = [{formattedArgs}]");
-        lines.Add($"timeout_ms = {b.TimeoutMs}");
+        CodexCredentialCommand.AppendToml(lines, b.ProviderId, b.BrokerCommand, b.BrokerArgs, b.TimeoutMs);
 
         return lines;
     }
