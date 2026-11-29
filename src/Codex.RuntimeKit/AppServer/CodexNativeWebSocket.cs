@@ -182,6 +182,14 @@ internal sealed class CodexNativeWebSocketRequests(ClientWebSocket socket) : ICo
         {
             using var response = JsonDocument.Parse(payload);
             var data = response.RootElement;
+            if (data.TryGetProperty("method", out var refresh) && refresh.ValueEquals(CodexNativeChatGptAccount.RefreshMethod) &&
+                data.TryGetProperty("id", out var refreshId))
+            {
+                await socket.SendAsync(CodexNativeChatGptAccount.RejectRefresh(refreshId), WebSocketMessageType.Text, true,
+                    deadline.Token).ConfigureAwait(false);
+                throw new UnauthorizedAccessException(CodexNativeChatGptAccount.RejectedMessage);
+            }
+
             if (!data.TryGetProperty("id", out var responseId) || responseId.ValueKind != JsonValueKind.Number ||
                 !responseId.TryGetInt32(out var number) || number != id)
                 continue;

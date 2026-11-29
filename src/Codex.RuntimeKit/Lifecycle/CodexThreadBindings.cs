@@ -4,7 +4,13 @@ using Codex.RuntimeKit.Configuration;
 
 namespace Codex.RuntimeKit.Lifecycle;
 
-public sealed record CodexThreadBinding(Guid ThreadId, Guid ProfileId, int Generation, Guid? ParentThreadId);
+public sealed record CodexThreadBinding(Guid ThreadId, Guid ProfileId, int Generation, Guid? ParentThreadId)
+{
+    public Guid? CredentialReference { get; init; }
+    public string? CredentialRevision { get; init; }
+    public string? RouteRevision { get; init; }
+    public string? InitialProfileRevisionId { get; init; }
+}
 
 public sealed record CodexTurnBinding(CodexThreadBinding Thread, CodexProfileRevision Revision, Guid WorkerId, Guid ExecutionId);
 
@@ -74,12 +80,7 @@ public sealed class CodexManagedWorkspace
             CodexProfileFiles.ValidateLocalPath(path);
         }
 
-        var credentials = CodexRuntimeAuthFile.GetPath(RootDirectory);
-        CodexProfileFiles.ValidateLocalPath(credentials);
-        if (File.Exists(credentials))
-        {
-            throw new InvalidDataException("The common workspace cannot contain a shared credential file.");
-        }
+        ValidateCredentialStorage();
 
         var logDirectory = Path.Combine(workerDirectory, "log");
         var temporary = Path.Combine(workerDirectory, "tmp");
@@ -99,6 +100,16 @@ public sealed class CodexManagedWorkspace
             ExecutableArgumentPrefix = CodexProfileConfiguration.CreateWorkspaceStartupArguments(
                 store.ReadEffectiveConfiguration(revision), SqliteHome, logDirectory),
         };
+    }
+
+    internal void ValidateCredentialStorage()
+    {
+        foreach (var path in new[] { CodexRuntimeAuthFile.GetPath(RootDirectory), Path.Combine(RootDirectory, ".credentials.json") })
+        {
+            CodexProfileFiles.ValidateLocalPath(path);
+            if (File.Exists(path))
+                throw new InvalidDataException("The common workspace must keep account and MCP authorization in private storage.");
+        }
     }
 
     /// <summary>Serializes native initialization for callers using the same local workspace.</summary>
@@ -124,20 +135,47 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
 {
     private readonly CodexManagedWorkspace _workspace = workspace ?? throw new ArgumentNullException(nameof(workspace));
 
-    public CodexThreadBinding BindNativeThread(Guid threadId, Guid profileId, Guid? parentThreadId = null)
+    /// <summary>Records profile ownership for callers that only coordinate access to native history.</summary>
+    public CodexThreadBinding BindNativeThread(Guid threadId, Guid profileId, Guid? parentThreadId = null) =>
+        RecordBinding(threadId, profileId, parentThreadId, revision: null);
+
+    /// <summary>Binds a new native thread to the credential and route used to create it.</summary>
+    public CodexThreadBinding BindNativeThread(Guid threadId, CodexProfileRevision revision, Guid? parentThreadId = null)
+    {
+        ArgumentNullException.ThrowIfNull(revision);
+        if (revision.CredentialReference == Guid.Empty || string.IsNullOrWhiteSpace(revision.CredentialRevision) ||
+            string.IsNullOrWhiteSpace(revision.RouteRevision) || string.IsNullOrWhiteSpace(revision.RevisionId))
+        {
+            throw new InvalidDataException("A verified profile revision is required to bind the native thread.");
+        }
+
+        return RecordBinding(threadId, revision.ProfileId, parentThreadId, revision);
+    }
+
+    private CodexThreadBinding RecordBinding(Guid threadId, Guid profileId, Guid? parentThreadId, CodexProfileRevision? revision)
     {
         if (threadId == Guid.Empty || profileId == Guid.Empty || parentThreadId == threadId)
         {
             throw new ArgumentException("A native thread ID and owner profile are required.");
         }
 
-        if (parentThreadId is { } parent) Resolve(parent, profileId);
+        if (parentThreadId is { } parent)
+        {
+            if (revision is null) Resolve(parent, profileId);
+            else Resolve(parent, revision);
+        }
         var path = BindingPath(threadId);
         Directory.CreateDirectory(_workspace.BindingsDirectory);
         var temporary = Path.Combine(_workspace.BindingsDirectory, $".{Guid.NewGuid():N}.tmp");
         try
         {
-            var created = new CodexThreadBinding(threadId, profileId, 1, parentThreadId);
+            var created = new CodexThreadBinding(threadId, profileId, 1, parentThreadId)
+            {
+                CredentialReference = revision?.CredentialReference,
+                CredentialRevision = revision?.CredentialRevision,
+                RouteRevision = revision?.RouteRevision,
+                InitialProfileRevisionId = revision?.RevisionId,
+            };
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(stream, created);
@@ -149,7 +187,7 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
         }
         catch (IOException) when (File.Exists(path))
         {
-            var existing = Resolve(threadId, profileId);
+            var existing = revision is null ? Resolve(threadId, profileId) : Resolve(threadId, revision);
             if (existing.ParentThreadId != parentThreadId)
             {
                 throw new InvalidOperationException("The native thread is already bound with a different continuation.");
@@ -181,16 +219,30 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
         return binding;
     }
 
+    /// <summary>Resolves the thread only within its persisted authorization and route.</summary>
+    public CodexThreadBinding Resolve(Guid threadId, CodexProfileRevision revision)
+    {
+        ArgumentNullException.ThrowIfNull(revision);
+        var binding = Resolve(threadId, revision.ProfileId);
+        if (binding.CredentialReference != revision.CredentialReference || binding.CredentialRevision != revision.CredentialRevision ||
+            binding.RouteRevision != revision.RouteRevision || string.IsNullOrWhiteSpace(binding.InitialProfileRevisionId))
+        {
+            throw new UnauthorizedAccessException("The native thread's bound authorization or route could not be confirmed.");
+        }
+
+        return binding;
+    }
+
     public CodexTurnLease AcquireTurn(Guid threadId, Guid authorizedProfileId, CodexProfileRevision appliedRevision,
         string eligibleRevisionId, Guid workerId, Guid executionId)
     {
         ArgumentNullException.ThrowIfNull(appliedRevision);
-        var thread = Resolve(threadId, authorizedProfileId);
         if (appliedRevision.ProfileId != authorizedProfileId)
         {
             throw new UnauthorizedAccessException("The applied configuration belongs to another connection.");
         }
 
+        var thread = Resolve(threadId, appliedRevision);
         if (eligibleRevisionId != appliedRevision.RevisionId || workerId == Guid.Empty || executionId == Guid.Empty)
         {
             throw new InvalidOperationException("The worker is not on an eligible revision for this execution.");

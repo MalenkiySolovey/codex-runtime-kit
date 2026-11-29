@@ -26,6 +26,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     private readonly string _project;
     private readonly string _workerDirectory;
     private readonly IAppServerProcessLifecycleObserver? _observer;
+    private readonly Func<CodexProfileRevision, ICodexAppServerRequests, CancellationToken, Task>? _bindAuthorization;
     private readonly string _path = "/" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly WindowsCodexDesktopListenerOwnerResolver _identity = new();
@@ -36,9 +37,11 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     private DateTimeOffset? _desktopStarted;
     private readonly HashSet<Connection> _connections = [];
     private int _disposed;
+    private int _authorizationRejected;
 
     private CodexManagedDesktopBackend(CodexDesktopInstallation installation, CodexManagedWorkspace workspace,
-        CodexProfileRevisionStore store, string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer)
+        CodexProfileRevisionStore store, string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer,
+        Func<CodexProfileRevision, ICodexAppServerRequests, CancellationToken, Task>? bindAuthorization)
     {
         _installation = installation;
         _workspace = workspace;
@@ -47,6 +50,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         _project = project;
         _workerDirectory = workerDirectory;
         _observer = observer;
+        _bindAuthorization = bindAuthorization;
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
         builder.Configuration.Sources.Clear();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
@@ -63,6 +67,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         new UriBuilder(_server.Urls.Single()) { Scheme = "ws", Path = _path }.Uri;
 
     public CodexProfileRevisionCoordinator? Revisions { get; set; }
+    public bool IsBoundAuthorizationRejected => Volatile.Read(ref _authorizationRejected) != 0;
 
     public event EventHandler? NativeIdleBoundary;
 
@@ -70,13 +75,30 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         (Volatile.Read(ref _worker)?.DesktopReady.Task ?? Task.FromException(
             new InvalidOperationException("There is no verified App Server for this Desktop."))).WaitAsync(cancellationToken);
 
-    public static async Task<CodexManagedDesktopBackend> StartAsync(CodexDesktopInstallation installation,
+    public static Task<CodexManagedDesktopBackend> StartAsync(CodexDesktopInstallation installation,
         CodexManagedWorkspace workspace, CodexProfileRevisionStore store, CodexProfileRevision initial,
         string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        StartCoreAsync(installation, workspace, store, initial, project, workerDirectory, observer, null, cancellationToken);
+
+    public static Task<CodexManagedDesktopBackend> StartOfficialAsync(CodexDesktopInstallation installation,
+        CodexManagedWorkspace workspace, CodexProfileRevisionStore store, CodexProfileRevision initial,
+        string project, string workerDirectory,
+        Func<CodexProfileRevision, ICodexAppServerRequests, CancellationToken, Task> bindAuthorization,
+        IAppServerProcessLifecycleObserver? observer = null, CancellationToken cancellationToken = default) =>
+        StartCoreAsync(installation, workspace, store, initial, project, workerDirectory, observer,
+            bindAuthorization ?? throw new ArgumentNullException(nameof(bindAuthorization)), cancellationToken);
+
+    private static async Task<CodexManagedDesktopBackend> StartCoreAsync(CodexDesktopInstallation installation,
+        CodexManagedWorkspace workspace, CodexProfileRevisionStore store, CodexProfileRevision initial,
+        string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer,
+        Func<CodexProfileRevision, ICodexAppServerRequests, CancellationToken, Task>? bindAuthorization,
+        CancellationToken cancellationToken)
     {
         if (!Supports(installation)) throw new NotSupportedException("This Desktop App Server contract has not been qualified.");
-        var backend = new CodexManagedDesktopBackend(installation, workspace, store, project, workerDirectory, observer);
+        if ((initial.CatalogPath is null) != (bindAuthorization is not null))
+            throw new InvalidDataException("The native authorization does not match the selected profile kind.");
+        var backend = new CodexManagedDesktopBackend(installation, workspace, store, project, workerDirectory, observer, bindAuthorization);
         try
         {
             backend._worker = await backend.StartWorkerAsync(initial, cancellationToken).ConfigureAwait(false);
@@ -107,6 +129,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         if (Volatile.Read(ref _disposed) != 0) return CodexProfileRevisionState.RuntimeUnverified;
+        if (IsBoundAuthorizationRejected) return CodexProfileRevisionState.BindingChanged;
         if (applied.ProfileId != desired.ProfileId || applied.CredentialReference != desired.CredentialReference ||
             applied.CredentialRevision != desired.CredentialRevision || applied.RouteRevision != desired.RouteRevision ||
             applied.RuntimeIdentity != desired.RuntimeIdentity)
@@ -183,6 +206,8 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         try
         {
             using var control = await OpenControlAsync(native, cancellationToken).ConfigureAwait(false);
+            if (_bindAuthorization is not null)
+                await _bindAuthorization(revision, control, cancellationToken).ConfigureAwait(false);
             if (!await CodexNativeProfileRefresh.VerifyWorkerAsync(control, _store, revision, _project, cancellationToken).ConfigureAwait(false))
                 throw new InvalidDataException("The owned App Server did not confirm the connection's effective settings and model view.");
             var configuration = _store.ReadEffectiveConfiguration(revision);
@@ -323,6 +348,21 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             if (boundary && revisions is not null) await revisions.ObserveAsync(connection.Token).ConfigureAwait(false);
 
             using var dispatch = await connection.Worker.Admission.AcquireDispatchAsync(connection.Token).ConfigureAwait(false);
+            if (boundary && IsBoundAuthorizationRejected)
+            {
+                await connection.RejectAsync(frame, CodexNativeChatGptAccount.RejectedMessage).ConfigureAwait(false);
+                continue;
+            }
+            if (boundary)
+            {
+                try { _workspace.ValidateCredentialStorage(); }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
+                {
+                    await connection.RejectAsync(frame, "The native credential storage must be private to the connection.").ConfigureAwait(false);
+                    continue;
+                }
+            }
+
             if (boundary && revisions is not null &&
                 (revisions.Status.State is not (CodexProfileRevisionState.Current or CodexProfileRevisionState.InvalidSource) ||
                     revisions.Status.Applied.RevisionId != connection.Worker.Revision.RevisionId))
@@ -342,7 +382,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
                 frame.TryGetProperty("id", out var initializeId))
                 connection.InitializeRequest = initializeId.GetRawText();
             var outbound = connection.Worker.Scope.ApplyResumeDefault(frame, payload);
-            await connection.Native.SendAsync(outbound, WebSocketMessageType.Text, true, connection.Token).ConfigureAwait(false);
+            await connection.SendNativeAsync(outbound).ConfigureAwait(false);
         }
     }
 
@@ -353,6 +393,15 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         {
             using var document = JsonDocument.Parse(payload);
             var frame = document.RootElement;
+            if (_bindAuthorization is not null && frame.TryGetProperty("method", out var refresh) &&
+                refresh.ValueEquals(CodexNativeChatGptAccount.RefreshMethod) && frame.TryGetProperty("id", out var request))
+            {
+                Volatile.Write(ref _authorizationRejected, 1);
+                await connection.SendNativeAsync(CodexNativeChatGptAccount.RejectRefresh(request)).ConfigureAwait(false);
+                NativeIdleBoundary?.Invoke(this, EventArgs.Empty);
+                continue;
+            }
+
             var outbound = connection.Worker.Scope.InspectNativeFrame(frame, payload, connection.Id);
             if (outbound is null) continue;
             var isRequestOrEvent = frame.TryGetProperty("method", out var method);
@@ -402,6 +451,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     {
         private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(request, stopping);
         private readonly SemaphoreSlim _desktopWrite = new(1, 1);
+        private readonly SemaphoreSlim _nativeWrite = new(1, 1);
         public Guid Id { get; } = Guid.NewGuid();
         public string? InitializeRequest { get; set; }
         public WebSocket Desktop { get; } = desktop;
@@ -422,6 +472,13 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             finally { _desktopWrite.Release(); }
         }
 
+        public async Task SendNativeAsync(ReadOnlyMemory<byte> frame)
+        {
+            await _nativeWrite.WaitAsync(Token).ConfigureAwait(false);
+            try { await Native.SendAsync(frame, WebSocketMessageType.Text, true, Token).ConfigureAwait(false); }
+            finally { _nativeWrite.Release(); }
+        }
+
         public Task RejectAsync(JsonElement frame, string message) => frame.TryGetProperty("id", out var id)
             ? SendDesktopAsync(JsonSerializer.SerializeToUtf8Bytes(new { id, error = new { code = -32600, message } }))
             : Task.CompletedTask;
@@ -431,6 +488,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             Desktop.Dispose();
             Native.Dispose();
             _desktopWrite.Dispose();
+            _nativeWrite.Dispose();
             _stop.Dispose();
         }
     }

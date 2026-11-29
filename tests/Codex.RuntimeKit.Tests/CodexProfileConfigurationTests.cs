@@ -68,20 +68,31 @@ public sealed class CodexProfileConfigurationTests
         var thread = Guid.NewGuid();
         var id = Guid.NewGuid();
         var revision = new CodexProfileRevision(profile, id, "r1", "r2", "runtime", "", "", null, null, "", "applied-1");
-        registry.BindNativeThread(thread, profile);
+        registry.BindNativeThread(thread, revision);
         using (var turn = registry.AcquireTurn(thread, profile, revision, "applied-1", id, Guid.NewGuid()))
         {
             var reopened = new CodexThreadBindings(workspace);
-            Assert.Equal(profile, reopened.Resolve(thread, profile).ProfileId);
+            var binding = reopened.Resolve(thread, revision);
+            Assert.Equal(profile, binding.ProfileId);
+            Assert.Equal(id, binding.CredentialReference);
+            Assert.Equal("applied-1", binding.InitialProfileRevisionId);
             Assert.Throws<UnauthorizedAccessException>(() => reopened.Resolve(thread, other));
             Assert.Throws<UnauthorizedAccessException>(() => reopened.BindNativeThread(thread, other));
+            Assert.Throws<UnauthorizedAccessException>(() => reopened.Resolve(thread, revision with { CredentialRevision = "revoked" }));
+            Assert.Throws<UnauthorizedAccessException>(() => reopened.Resolve(thread, revision with { RouteRevision = "changed" }));
             Assert.Throws<IOException>(() => reopened.AcquireThreadWriter(thread, profile));
             Assert.Throws<InvalidOperationException>(() =>
                 reopened.AcquireTurn(thread, profile, revision, "applied-2", id, Guid.NewGuid()));
             Assert.Equal("applied-1", turn.Binding.Revision.RevisionId);
         }
 
-        using var writer = registry.AcquireThreadWriter(thread, profile);
+        var updated = revision with { RevisionId = "applied-2" };
+        using var nextTurn = registry.AcquireTurn(thread, profile, updated, updated.RevisionId, id, Guid.NewGuid());
+        Assert.Equal("applied-2", nextTurn.Binding.Revision.RevisionId);
+        var ownerOnlyThread = Guid.NewGuid();
+        registry.BindNativeThread(ownerOnlyThread, profile);
+        Assert.Throws<UnauthorizedAccessException>(() => registry.BindNativeThread(ownerOnlyThread, updated));
+        Assert.Throws<UnauthorizedAccessException>(() => registry.AcquireTurn(ownerOnlyThread, profile, updated, updated.RevisionId, id, Guid.NewGuid()));
     }
 
     [Fact]
@@ -96,6 +107,26 @@ public sealed class CodexProfileConfigurationTests
         Assert.Throws<InvalidDataException>(() => workspace.ResolveRolloutPath(path, archived: true));
         Assert.Throws<InvalidDataException>(() =>
             workspace.ResolveRolloutPath(System.IO.Path.Combine(directory.Path, "different-root", "rollout.jsonl")));
+    }
+
+    [Theory]
+    [InlineData("auth.json")]
+    [InlineData(".credentials.json")]
+    public void SharedWorkspaceRejectsCredentialFilesBeforeStartingANativeWorker(string fileName)
+    {
+        using var directory = new TemporaryDirectory();
+        var workspace = new CodexManagedWorkspace(System.IO.Path.Combine(directory.Path, "common"));
+        Directory.CreateDirectory(workspace.RootDirectory);
+        var authorizationFile = System.IO.Path.Combine(workspace.RootDirectory, fileName);
+        File.WriteAllText(authorizationFile, "fixture");
+        var store = new CodexProfileRevisionStore(System.IO.Path.Combine(directory.Path, "revisions"),
+            System.IO.Path.Combine(directory.Path, "catalogs"), new TestConfigFileSystem());
+        var revision = new CodexProfileRevision(Guid.NewGuid(), Guid.NewGuid(), "r1", "r2", "runtime", "", "", null, null, "", "applied");
+        var worker = System.IO.Path.Combine(directory.Path, "worker");
+
+        Assert.Throws<InvalidDataException>(() => workspace.PrepareWorker("codex", directory.Path, worker, store, revision));
+        Assert.False(Directory.Exists(worker));
+        Assert.Equal("fixture", File.ReadAllText(authorizationFile));
     }
 
     [Fact]

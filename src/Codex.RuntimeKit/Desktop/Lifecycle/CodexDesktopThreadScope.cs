@@ -13,6 +13,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
     {
         "account/logout", "account/gatewayOAuth/login", "account/gatewayOAuth/cancel",
         "modelProvider/config/write", "modelProvider/default/set", "config/batchWrite", "config/value/write",
+        "mcpServer/oauth/login",
         "thread/inject_items", "thread/attachmentOwner/list", "thread/section/move",
     };
 
@@ -117,7 +118,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             if (request.Method is "thread/start" or "thread/fork")
             {
                 var created = ReadThreadId(result) ?? throw new InvalidDataException("The native new thread ID is absent.");
-                bindings.BindNativeThread(created, revision.ProfileId, request.Thread);
+                bindings.BindNativeThread(created, revision, request.Thread);
             }
             else if (request.Method == "thread/resume" && ReadThreadId(result) != request.Thread)
             {
@@ -144,7 +145,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
 
     private bool Owns(Guid thread)
     {
-        try { return bindings.Resolve(thread, revision.ProfileId).ThreadId == thread; }
+        try { return bindings.Resolve(thread, revision).ThreadId == thread; }
         catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
         {
             return false;

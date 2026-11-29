@@ -193,6 +193,8 @@ public static class CodexProfileConfiguration
     {
         var effective = Parse(snapshot);
         effective["cli_auth_credentials_store"] = "ephemeral";
+        // The native OS MCP keyring can resolve unmanaged credentials by server name and URL.
+        effective["mcp_oauth_credentials_store"] = "file";
         effective["sqlite_home"] = sqliteHome;
         effective["log_dir"] = logDirectory;
         // The native memories database shares sqlite_home even when Codex homes differ.

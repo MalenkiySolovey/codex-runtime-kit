@@ -17,9 +17,10 @@ public sealed class CodexDesktopThreadScopeTests
         var bindings = new CodexThreadBindings(new(directory.Path));
         var ownerThread = Guid.NewGuid();
         var foreignThread = Guid.NewGuid();
-        bindings.BindNativeThread(ownerThread, owner);
-        bindings.BindNativeThread(foreignThread, foreign);
-        using var scope = new CodexDesktopThreadScope(bindings, Revision(owner), "openai", null, Guid.NewGuid());
+        var revision = Revision(owner);
+        bindings.BindNativeThread(ownerThread, revision);
+        bindings.BindNativeThread(foreignThread, Revision(foreign));
+        using var scope = new CodexDesktopThreadScope(bindings, revision, "openai", null, Guid.NewGuid());
 
         Assert.False(scope.TryAdmit(Request(1, "thread/resume", new { threadId = foreignThread })));
         Assert.False(scope.TryAdmit(Request(2, "thread/resume", new { threadId = ownerThread, modelProvider = "another" })));
@@ -33,6 +34,9 @@ public sealed class CodexDesktopThreadScopeTests
         Assert.True(scope.TryAdmit(Request(4, "turn/start", new { threadId = ownerThread })));
         Assert.ThrowsAny<IOException>(() => bindings.AcquireThreadWriter(ownerThread, owner));
         Assert.True(scope.TryAdmit(Request(5, "turn/interrupt", new { threadId = ownerThread })));
+        using var replacedCredential = new CodexDesktopThreadScope(bindings,
+            revision with { CredentialRevision = "another-revision" }, "openai", null, Guid.NewGuid());
+        Assert.False(replacedCredential.TryAdmit(Request(6, "thread/resume", new { threadId = ownerThread })));
         var completed = JsonSerializer.SerializeToElement(new { method = "turn/completed", @params = new { threadId = ownerThread } });
         Assert.NotNull(scope.InspectNativeFrame(completed, JsonSerializer.SerializeToUtf8Bytes(completed)));
         using var writer = bindings.AcquireThreadWriter(ownerThread, owner);
@@ -48,8 +52,9 @@ public sealed class CodexDesktopThreadScopeTests
         var owner = Guid.NewGuid();
         var thread = Guid.NewGuid();
         var bindings = new CodexThreadBindings(new(directory.Path));
-        bindings.BindNativeThread(thread, owner);
-        using var scope = new CodexDesktopThreadScope(bindings, Revision(owner), "openai", "new-model", Guid.NewGuid());
+        var revision = Revision(owner);
+        bindings.BindNativeThread(thread, revision);
+        using var scope = new CodexDesktopThreadScope(bindings, revision, "openai", "new-model", Guid.NewGuid());
 
         var implicitModel = Request(1, "thread/resume", new { threadId = thread });
         using var forwarded = JsonDocument.Parse(scope.ApplyResumeDefault(implicitModel, JsonSerializer.SerializeToUtf8Bytes(implicitModel)));

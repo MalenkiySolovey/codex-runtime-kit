@@ -80,6 +80,8 @@ public sealed class CodexNativeProfileRefresh(
             cancellationToken: cancellationToken).ConfigureAwait(false);
         var provider = EffectiveProvider(readback);
         return provider == CodexProfileConfiguration.ReadProvider(store.ReadEffectiveConfiguration(revision)) &&
+            readback.GetProperty("config").TryGetProperty("mcp_oauth_credentials_store", out var mcpStore) &&
+            mcpStore.ValueEquals("file") &&
             Matches(readback, expected, expected.Keys) &&
             await VerifyModelViewAsync(worker, revision, expected, provider, cancellationToken).ConfigureAwait(false);
     }
