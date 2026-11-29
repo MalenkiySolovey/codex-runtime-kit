@@ -41,6 +41,25 @@ public sealed class CodexDesktopThreadScopeTests
     private static CodexProfileRevision Revision(Guid profileId) =>
         new(profileId, profileId, "credential", "route", "runtime", "source", "config", null, null, "config.toml", "revision");
 
+    [Fact]
+    public void ResumeFillsTheBoundDefaultAndPreservesExplicitModelSelections()
+    {
+        using var directory = new TemporaryDirectory();
+        var owner = Guid.NewGuid();
+        var thread = Guid.NewGuid();
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        bindings.BindNativeThread(thread, owner);
+        using var scope = new CodexDesktopThreadScope(bindings, Revision(owner), "openai", "new-model", Guid.NewGuid());
+
+        var implicitModel = Request(1, "thread/resume", new { threadId = thread });
+        using var forwarded = JsonDocument.Parse(scope.ApplyResumeDefault(implicitModel, JsonSerializer.SerializeToUtf8Bytes(implicitModel)));
+        Assert.Equal("new-model", forwarded.RootElement.GetProperty("params").GetProperty("model").GetString());
+
+        var explicitModel = Request(2, "thread/resume", new { threadId = thread, model = "selected-model" });
+        var payload = JsonSerializer.SerializeToUtf8Bytes(explicitModel);
+        Assert.True(scope.ApplyResumeDefault(explicitModel, payload).Span.SequenceEqual(payload));
+    }
+
     private static JsonElement Request(int id, string method, object parameters) =>
         JsonSerializer.SerializeToElement(new { id, method, @params = parameters });
 }

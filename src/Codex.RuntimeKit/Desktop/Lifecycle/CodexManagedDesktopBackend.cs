@@ -341,7 +341,8 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             if (frame.TryGetProperty("method", out var initialize) && initialize.ValueEquals("initialize") &&
                 frame.TryGetProperty("id", out var initializeId))
                 connection.InitializeRequest = initializeId.GetRawText();
-            await connection.Native.SendAsync(payload, WebSocketMessageType.Text, true, connection.Token).ConfigureAwait(false);
+            var outbound = connection.Worker.Scope.ApplyResumeDefault(frame, payload);
+            await connection.Native.SendAsync(outbound, WebSocketMessageType.Text, true, connection.Token).ConfigureAwait(false);
         }
     }
 

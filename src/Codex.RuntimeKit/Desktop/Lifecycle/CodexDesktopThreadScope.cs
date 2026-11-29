@@ -74,6 +74,22 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         }
     }
 
+    public ReadOnlyMemory<byte> ApplyResumeDefault(JsonElement frame, ReadOnlyMemory<byte> payload)
+    {
+        if (defaultModel is null || !frame.TryGetProperty("method", out var method) ||
+            !method.ValueEquals("thread/resume") || !frame.TryGetProperty("params", out var parameters) ||
+            parameters.ValueKind != JsonValueKind.Object ||
+            parameters.TryGetProperty("model", out var selected) && selected.ValueKind != JsonValueKind.Null)
+        {
+            return payload;
+        }
+
+        // Native resume otherwise restores a model saved in the rollout before the profile revision changed.
+        var request = JsonNode.Parse(payload.Span)!;
+        request["params"]!["model"] = defaultModel;
+        return JsonSerializer.SerializeToUtf8Bytes(request);
+    }
+
     public ReadOnlyMemory<byte>? InspectNativeFrame(JsonElement frame, ReadOnlyMemory<byte> payload, Guid connection = default)
     {
         lock (_sync)
