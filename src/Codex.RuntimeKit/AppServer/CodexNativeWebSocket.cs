@@ -154,19 +154,25 @@ internal sealed class CodexNativeWebSocket : IAsyncDisposable
     }
 }
 
-internal sealed class CodexNativeWebSocketRequests(ClientWebSocket socket) : ICodexAppServerRequests, IDisposable
+internal sealed class CodexNativeWebSocketRequests(ClientWebSocket socket, bool leaveOpen = false) : ICodexAppServerRequests, IDisposable
 {
     private int _requestId;
 
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
-        await RequestAsync("initialize", new
+        await InitializeAsync(JsonSerializer.SerializeToElement(new
         {
             clientInfo = new { name = "codex_runtime_kit_control", version = "1.0.0" },
             capabilities = new { experimentalApi = true },
-        }, cancellationToken: cancellationToken).ConfigureAwait(false);
-        await socket.SendAsync("{\"method\":\"initialized\"}"u8.ToArray(), WebSocketMessageType.Text, true,
-            cancellationToken).ConfigureAwait(false);
+        }), cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task InitializeAsync(JsonElement parameters, CancellationToken cancellationToken, bool sendInitialized = true)
+    {
+        await RequestAsync("initialize", parameters, cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (sendInitialized)
+            await socket.SendAsync("{\"method\":\"initialized\"}"u8.ToArray(), WebSocketMessageType.Text, true,
+                cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<JsonElement> RequestAsync(string method, object? parameters = null, TimeSpan? timeout = null,
@@ -200,7 +206,10 @@ internal sealed class CodexNativeWebSocketRequests(ClientWebSocket socket) : ICo
         throw new EndOfStreamException("The owned App Server closed its control connection.");
     }
 
-    public void Dispose() => socket.Dispose();
+    public void Dispose()
+    {
+        if (!leaveOpen) socket.Dispose();
+    }
 }
 
 internal static class CodexNativeSocketMessage

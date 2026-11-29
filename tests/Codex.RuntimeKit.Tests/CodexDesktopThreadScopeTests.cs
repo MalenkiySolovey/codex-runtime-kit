@@ -65,6 +65,56 @@ public sealed class CodexDesktopThreadScopeTests
         Assert.True(scope.ApplyResumeDefault(explicitModel, payload).Span.SequenceEqual(payload));
     }
 
+    [Fact]
+    public void OnlySuccessfulNativeSubscriptionsAreRestoredAfterAnIdleReplacement()
+    {
+        using var directory = new TemporaryDirectory();
+        var revision = Revision(Guid.NewGuid());
+        var thread = Guid.NewGuid();
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        bindings.BindNativeThread(thread, revision);
+        using var scope = new CodexDesktopThreadScope(bindings, revision, "openai", null, Guid.NewGuid());
+        var subscriptions = new List<(Guid Id, bool Subscribed)>();
+        void Observe(JsonElement frame) => scope.InspectNativeFrame(frame, JsonSerializer.SerializeToUtf8Bytes(frame),
+            setSubscription: (id, subscribed) => subscriptions.Add((id, subscribed)));
+
+        Assert.True(scope.TryAdmit(Request(1, "thread/resume", new { threadId = thread })));
+        Observe(JsonSerializer.SerializeToElement(new { id = 1, result = new { thread = new { id = thread } } }));
+        Assert.True(scope.TryAdmit(Request(2, "thread/unsubscribe", new { threadId = thread })));
+        Observe(JsonSerializer.SerializeToElement(new { id = 2, error = new { code = -32600 } }));
+        Assert.Single(subscriptions);
+        Assert.True(scope.TryAdmit(Request(3, "thread/unsubscribe", new { threadId = thread })));
+        Observe(JsonSerializer.SerializeToElement(new { id = 3, result = new { status = "unsubscribed" } }));
+
+        Assert.Equal([(thread, true), (thread, false)], subscriptions);
+    }
+
+    [Fact]
+    public void SuccessfulThreadSelectionsTakePrecedenceOverAChangedProfileDefault()
+    {
+        using var directory = new TemporaryDirectory();
+        var revision = Revision(Guid.NewGuid());
+        var thread = Guid.NewGuid();
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        using var first = new CodexDesktopThreadScope(bindings, revision, "openai", "profile-model", Guid.NewGuid());
+        void Observe(JsonElement frame) => first.InspectNativeFrame(frame, JsonSerializer.SerializeToUtf8Bytes(frame));
+
+        Assert.True(first.TryAdmit(Request(1, "thread/start", new { model = "picked-model" })));
+        Observe(JsonSerializer.SerializeToElement(new { id = 1, result = new { thread = new { id = thread } } }));
+        Assert.True(first.TryAdmit(Request(2, "turn/start", new { threadId = thread, model = "rejected-model", effort = "max" })));
+        Observe(JsonSerializer.SerializeToElement(new { id = 2, error = new { code = -32600 } }));
+        Assert.Equal(new CodexDesktopThreadScope.ModelSelection("picked-model", null), first.GetSelection(thread));
+        Assert.True(first.TryAdmit(Request(3, "turn/start", new { threadId = thread, effort = "high" })));
+        Observe(JsonSerializer.SerializeToElement(new { id = 3, result = new { turn = new { id = Guid.NewGuid() } } }));
+
+        using var successor = new CodexDesktopThreadScope(bindings, revision, "openai", "new-default", Guid.NewGuid());
+        successor.RecordSelection(thread, first.GetSelection(thread));
+        var resume = Request(4, "thread/resume", new { threadId = thread });
+        using var restored = JsonDocument.Parse(successor.ApplyResumeDefault(resume, JsonSerializer.SerializeToUtf8Bytes(resume)));
+        Assert.Equal("picked-model", restored.RootElement.GetProperty("params").GetProperty("model").GetString());
+        Assert.Equal("high", successor.GetSelection(thread).Effort);
+    }
+
     private static JsonElement Request(int id, string method, object parameters) =>
         JsonSerializer.SerializeToElement(new { id, method, @params = parameters });
 }

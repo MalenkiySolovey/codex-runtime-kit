@@ -72,10 +72,17 @@ public sealed class CodexDesktopDebugTransport
         return targets;
     }
 
-    public async Task<CodexDesktopRendererAttachResult> AttachToMainRendererAsync(
+    public Task<CodexDesktopRendererAttachResult> AttachToMainRendererAsync(
         CodexDesktopDebugEndpoint endpoint,
         IReadOnlyList<CodexDesktopRendererTarget> targets,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) => AttachRendererAsync(endpoint, targets, false, cancellationToken);
+
+    internal Task<CodexDesktopRendererAttachResult> AttachToProfileFolderRendererAsync(
+        CodexDesktopDebugEndpoint endpoint, IReadOnlyList<CodexDesktopRendererTarget> targets,
+        CancellationToken cancellationToken) => AttachRendererAsync(endpoint, targets, true, cancellationToken);
+
+    private async Task<CodexDesktopRendererAttachResult> AttachRendererAsync(CodexDesktopDebugEndpoint endpoint,
+        IReadOnlyList<CodexDesktopRendererTarget> targets, bool requireProfileFolderToolbar, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(targets);
@@ -104,7 +111,10 @@ public sealed class CodexDesktopDebugTransport
                 userGesture = false,
             }, cancellationToken).ConfigureAwait(false);
 
-            if (!TryReadSignals(result, out var signals) || !CodexDesktopRendererVerifier.AcceptSemanticSignals(signals))
+            if (!TryReadSignals(result, out var signals, out var profileToolbar) ||
+                !(requireProfileFolderToolbar
+                    ? profileToolbar && signals is { IsOfficialAppScheme: true, HasMainContent: true, HasComposer: true }
+                    : CodexDesktopRendererVerifier.AcceptSemanticSignals(signals)))
             {
                 await session.DisposeAsync().ConfigureAwait(false);
                 return new(CodexDesktopRendererSelectionState.InvalidTarget, null, "desktop.renderer.semantic-signals-missing");
@@ -154,9 +164,10 @@ public sealed class CodexDesktopDebugTransport
         return true;
     }
 
-    private static bool TryReadSignals(JsonElement response, out CodexDesktopRendererSignals? signals)
+    private static bool TryReadSignals(JsonElement response, out CodexDesktopRendererSignals? signals, out bool profileToolbar)
     {
         signals = null;
+        profileToolbar = false;
         if (!response.TryGetProperty("result", out var result) ||
             !result.TryGetProperty("result", out var remoteResult) ||
             !remoteResult.TryGetProperty("value", out var value) ||
@@ -170,6 +181,7 @@ public sealed class CodexDesktopDebugTransport
             ReadBoolean(value, "hasMainContent"),
             ReadBoolean(value, "hasComposer"),
             ReadBoolean(value, "hasCodexModeLabel"));
+        profileToolbar = ReadBoolean(value, "hasProfileFolderToolbar");
         return true;
     }
 
@@ -188,7 +200,10 @@ public sealed class CodexDesktopDebugTransport
               const visible = e => { const r=e.getBoundingClientRect(),s=getComputedStyle(e); return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'; };
               const controls=[...document.querySelectorAll('button,[role=tab],[role=combobox]')].filter(visible);
               const codex=controls.some(e=>/codex/i.test([e.getAttribute('aria-label'),e.getAttribute('title'),e.getAttribute('data-testid')].filter(Boolean).join(' ')));
-              return { isOfficialAppScheme: location.protocol==='app:', hasMainContent: !!document.querySelector('main'), hasComposer: !!document.querySelector('[data-testid*=composer],[contenteditable=true],textarea'), hasCodexModeLabel: codex };
+              const profileToolbar = location.href === 'app://-/index.html' &&
+                typeof window.electronBridge?.sendMessageFromView === 'function' &&
+                [...document.querySelectorAll('[data-app-shell-header-toolbar]')].filter(visible).length === 1;
+              return { isOfficialAppScheme: location.protocol==='app:', hasMainContent: !!document.querySelector('main'), hasComposer: !!document.querySelector('[data-testid*=composer],[contenteditable=true],textarea'), hasCodexModeLabel: codex, hasProfileFolderToolbar: profileToolbar };
             })()
             """;
     }

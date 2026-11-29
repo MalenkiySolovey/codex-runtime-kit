@@ -145,31 +145,45 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
                 return old.DesktopReady.Task.IsCompletedSuccessfully
                     ? CodexProfileRevisionState.Current
                     : CodexProfileRevisionState.Pending;
-            // This Desktop build recreates its primary window after a bound ChatGPT backend disconnects.
-            if (_bindAuthorization is not null) return CodexProfileRevisionState.RequiresNewDesktopSession;
             using var freeze = await old.Admission.TryAcquireReplacementAsync(
                 async token =>
                 {
                     using var control = await OpenControlAsync(old.Native, token).ConfigureAwait(false);
-                    return await CodexNativeWorkerIdleProbe.ProbeAsync(control, _bindings, applied.ProfileId, token).ConfigureAwait(false);
+                    return await CodexNativeWorkerIdleProbe.ProbeAsync(control, _bindings, applied.ProfileId, token,
+                        _bindAuthorization is null ? null : _workspace).ConfigureAwait(false);
                 }, cancellationToken).ConfigureAwait(false);
             if (freeze is null) return CodexProfileRevisionState.Pending;
 
+            var retained = new Dictionary<Connection, ConnectionSnapshot>();
+            if (_bindAuthorization is not null)
+            {
+                foreach (var connection in _connections.Where(connection => !connection.IsCancelled))
+                {
+                    if (connection.Snapshot() is not { } snapshot) return CodexProfileRevisionState.Pending;
+                    retained.Add(connection, snapshot);
+                }
+
+                if (retained.Count == 0) return CodexProfileRevisionState.Pending;
+            }
+
+            var selections = retained.Values.SelectMany(snapshot => snapshot.Threads).Distinct()
+                .ToDictionary(thread => thread, old.Scope.GetSelection);
             // A successor may only open the native workspace after the previous writer has released it.
             using var transaction = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
             transaction.CancelAfter(TimeSpan.FromMinutes(2));
-            CancelConnections();
+            if (retained.Count == 0) CancelConnections();
+            else foreach (var connection in retained.Keys) await connection.DetachNativeAsync().ConfigureAwait(false);
             _worker = null;
             await old.DisposeAsync().ConfigureAwait(false);
             try
             {
-                replacement = await StartWorkerAsync(desired, transaction.Token).ConfigureAwait(false);
+                replacement = await StartWorkerAsync(desired, retained, selections, transaction.Token).ConfigureAwait(false);
                 _worker = replacement;
             }
             catch (Exception exception) when (!transaction.IsCancellationRequested &&
                 exception is IOException or InvalidDataException or InvalidOperationException or TimeoutException or WebSocketException)
             {
-                _worker = await StartWorkerAsync(applied, transaction.Token).ConfigureAwait(false);
+                _worker = await StartWorkerAsync(applied, retained, selections, transaction.Token).ConfigureAwait(false);
                 return CodexProfileRevisionState.RuntimeUnverified;
             }
         }
@@ -186,6 +200,53 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         catch (TimeoutException)
         {
             return CodexProfileRevisionState.Pending;
+        }
+    }
+
+    private async Task<Worker> StartWorkerAsync(CodexProfileRevision revision,
+        IReadOnlyDictionary<Connection, ConnectionSnapshot> retained,
+        IReadOnlyDictionary<Guid, CodexDesktopThreadScope.ModelSelection> selections, CancellationToken cancellationToken)
+    {
+        var worker = await StartWorkerAsync(revision, cancellationToken).ConfigureAwait(false);
+        var prepared = new Dictionary<Connection, ClientWebSocket>();
+        try
+        {
+            foreach (var (connection, snapshot) in retained)
+            {
+                if (connection.IsCancelled) continue;
+                var socket = await worker.Native.ConnectAsync(cancellationToken).ConfigureAwait(false);
+                prepared.Add(connection, socket);
+                using var client = new CodexNativeWebSocketRequests(socket, leaveOpen: true);
+                await client.InitializeAsync(snapshot.InitializeParameters, cancellationToken, snapshot.SendsInitialized).ConfigureAwait(false);
+                foreach (var threadId in snapshot.Threads)
+                {
+                    _bindings.Resolve(threadId, revision);
+                    var selection = selections[threadId];
+                    var model = selection.Model ?? worker.DefaultModel;
+                    var config = selection.Effort is null ? null : new { model_reasoning_effort = selection.Effort };
+                    var restored = await client.RequestAsync("thread/resume", new { threadId, model, config, excludeTurns = true },
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    if (restored.GetProperty("thread").GetProperty("id").GetGuid() != threadId)
+                        throw new InvalidDataException("The successor did not restore the bound native thread.");
+                    worker.Scope.RecordSelection(threadId, selection);
+                }
+            }
+
+            foreach (var (connection, socket) in prepared)
+            {
+                if (connection.AttachNative(worker, socket, ForwardNativeAsync)) worker.DesktopReady.TrySetResult();
+                else socket.Dispose();
+            }
+
+            if (retained.Count > 0 && !worker.DesktopReady.Task.IsCompletedSuccessfully)
+                throw new IOException("The original Desktop connection closed before the native worker was restored.");
+            return worker;
+        }
+        catch
+        {
+            foreach (var socket in prepared.Values) socket.Dispose();
+            await worker.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
     }
 
@@ -215,7 +276,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             var configuration = _store.ReadEffectiveConfiguration(revision);
             var model = CodexProfileConfiguration.ReadModelSettings(configuration).Model;
             var provider = CodexProfileConfiguration.ReadProvider(configuration);
-            return new(native, new(_bindings, revision, provider, model, Guid.NewGuid()), revision);
+            return new(native, new(_bindings, revision, provider, model, Guid.NewGuid()), revision, model);
         }
         catch
         {
@@ -275,7 +336,12 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
                 try
                 {
                     connection = new(await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false),
-                        native, worker, context.RequestAborted, _stopping.Token);
+                        context.RequestAborted, _stopping.Token);
+                    if (!connection.AttachNative(worker, native, ForwardNativeAsync))
+                    {
+                        native.Dispose();
+                        return;
+                    }
                     _connections.Add(connection);
                 }
                 catch
@@ -289,24 +355,16 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
                 _lifecycle.Release();
             }
 
-            var outbound = ForwardDesktopAsync(connection);
-            var inbound = ForwardNativeAsync(connection);
-            await Task.WhenAny(outbound, inbound).ConfigureAwait(false);
-            connection.Cancel();
-            await Task.WhenAll(outbound, inbound).ConfigureAwait(false);
+            await ForwardDesktopAsync(connection).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is IOException or WebSocketException or OperationCanceledException or
+        catch (Exception exception) when (exception is IOException or InvalidDataException or WebSocketException or OperationCanceledException or
             InvalidOperationException or UnauthorizedAccessException or JsonException)
         {
             if (!context.Response.HasStarted) context.Response.StatusCode = 503;
         }
         finally
         {
-            if (connection is not null)
-            {
-                connection.Worker.Admission.MarkTransportUnverifiedIfOutstanding(connection.Id);
-                connection.Dispose();
-            }
+            if (connection is not null) await connection.DisposeAsync().ConfigureAwait(false);
         }
     }
 
@@ -351,11 +409,22 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             var revisions = Revisions;
             if (boundary && revisions is not null) await revisions.ObserveAsync(connection.Token).ConfigureAwait(false);
 
-            using var dispatch = await connection.Worker.Admission.AcquireDispatchAsync(connection.Token).ConfigureAwait(false);
+            while (!await DispatchDesktopFrameAsync(connection, frame, payload, boundary, revisions).ConfigureAwait(false)) { }
+        }
+    }
+
+    private async Task<bool> DispatchDesktopFrameAsync(Connection connection, JsonElement frame, ReadOnlyMemory<byte> payload,
+        bool boundary, CodexProfileRevisionCoordinator? revisions)
+    {
+        var link = await connection.WaitForNativeAsync().ConfigureAwait(false);
+        try
+        {
+            using var dispatch = await link.Worker.Admission.AcquireDispatchAsync(link.Token).ConfigureAwait(false);
+            if (link.IsRetiring) return false;
             if (boundary && IsBoundAuthorizationRejected)
             {
                 await connection.RejectAsync(frame, CodexNativeChatGptAccount.RejectedMessage).ConfigureAwait(false);
-                continue;
+                return true;
             }
             if (boundary)
             {
@@ -363,61 +432,83 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
                 catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
                 {
                     await connection.RejectAsync(frame, "The native credential storage must be private to the connection.").ConfigureAwait(false);
-                    continue;
+                    return true;
                 }
             }
 
             if (boundary && revisions is not null &&
                 (revisions.Status.State is not (CodexProfileRevisionState.Current or CodexProfileRevisionState.InvalidSource) ||
-                    revisions.Status.Applied.RevisionId != connection.Worker.Revision.RevisionId))
+                    revisions.Status.Applied.RevisionId != link.Worker.Revision.RevisionId))
             {
                 await connection.RejectAsync(frame, "The bound profile revision is not ready for a new execution. See Control Center.").ConfigureAwait(false);
-                continue;
+                return true;
             }
 
-            if (!connection.Worker.Scope.TryAdmit(frame, connection.Id))
+            if (!link.Worker.Scope.TryAdmit(frame, connection.Id))
             {
                 await connection.RejectAsync(frame, "The request is outside the active profile, or its selected model or effort is unavailable.").ConfigureAwait(false);
-                continue;
+                return true;
             }
 
-            connection.Worker.Admission.ObserveDesktopFrame(frame, connection.Id);
-            if (frame.TryGetProperty("method", out var initialize) && initialize.ValueEquals("initialize") &&
-                frame.TryGetProperty("id", out var initializeId))
-                connection.InitializeRequest = initializeId.GetRawText();
-            var outbound = connection.Worker.Scope.ApplyResumeDefault(frame, payload);
-            await connection.SendNativeAsync(outbound).ConfigureAwait(false);
+            link.Worker.Admission.ObserveDesktopFrame(frame, connection.Id);
+            var initialized = connection.ObserveDesktopInitialization(frame);
+            var outbound = link.Worker.Scope.ApplyResumeDefault(frame, payload);
+            await link.SendAsync(outbound).ConfigureAwait(false);
+            if (initialized && revisions?.Status.State == CodexProfileRevisionState.Pending)
+                NativeIdleBoundary?.Invoke(this, EventArgs.Empty);
+            return true;
+        }
+        catch (OperationCanceledException) when (link.IsRetiring && !connection.IsCancelled)
+        {
+            return false;
         }
     }
 
-    private async Task ForwardNativeAsync(Connection connection)
+    private async Task ForwardNativeAsync(Connection connection, NativeLink link)
     {
         using var buffer = new MemoryStream();
-        while (await CodexNativeSocketMessage.ReadAsync(connection.Native, buffer, connection.Token).ConfigureAwait(false) is { } payload)
+        try
         {
-            using var document = JsonDocument.Parse(payload);
-            var frame = document.RootElement;
-            if (_bindAuthorization is not null && frame.TryGetProperty("method", out var refresh) &&
-                refresh.ValueEquals(CodexNativeChatGptAccount.RefreshMethod) && frame.TryGetProperty("id", out var request))
+            while (await CodexNativeSocketMessage.ReadAsync(link.Socket, buffer, link.Token).ConfigureAwait(false) is { } payload)
             {
-                Volatile.Write(ref _authorizationRejected, 1);
-                await connection.SendNativeAsync(CodexNativeChatGptAccount.RejectRefresh(request)).ConfigureAwait(false);
-                NativeIdleBoundary?.Invoke(this, EventArgs.Empty);
-                continue;
-            }
+                using var document = JsonDocument.Parse(payload);
+                var frame = document.RootElement;
+                if (_bindAuthorization is not null && frame.TryGetProperty("method", out var refresh) &&
+                    refresh.ValueEquals(CodexNativeChatGptAccount.RefreshMethod) && frame.TryGetProperty("id", out var request))
+                {
+                    Volatile.Write(ref _authorizationRejected, 1);
+                    await link.SendAsync(CodexNativeChatGptAccount.RejectRefresh(request)).ConfigureAwait(false);
+                    NativeIdleBoundary?.Invoke(this, EventArgs.Empty);
+                    continue;
+                }
 
-            var outbound = connection.Worker.Scope.InspectNativeFrame(frame, payload, connection.Id);
-            if (outbound is null) continue;
-            var isRequestOrEvent = frame.TryGetProperty("method", out var method);
-            if (isRequestOrEvent) connection.Worker.Admission.ObserveNativeFrame(frame, connection.Id);
-            await connection.SendDesktopAsync(outbound.Value).ConfigureAwait(false);
-            if (!isRequestOrEvent) connection.Worker.Admission.ObserveNativeFrame(frame, connection.Id);
-            if (!isRequestOrEvent && frame.TryGetProperty("id", out var responseId) &&
-                responseId.GetRawText() == connection.InitializeRequest && frame.TryGetProperty("result", out _))
-                connection.Worker.DesktopReady.TrySetResult();
-            if (Revisions?.Status.State == CodexProfileRevisionState.Pending &&
-                (!isRequestOrEvent || method.ValueEquals("turn/completed") || method.ValueEquals("thread/status/changed")))
-                NativeIdleBoundary?.Invoke(this, EventArgs.Empty);
+                var outbound = link.Worker.Scope.InspectNativeFrame(frame, payload, connection.Id, connection.SetSubscription);
+                if (outbound is null) continue;
+                var isRequestOrEvent = frame.TryGetProperty("method", out var method);
+                if (isRequestOrEvent) link.Worker.Admission.ObserveNativeFrame(frame, connection.Id);
+                await connection.SendDesktopAsync(outbound.Value).ConfigureAwait(false);
+                if (!isRequestOrEvent)
+                {
+                    if (connection.ObserveNativeInitialization(frame)) link.Worker.DesktopReady.TrySetResult();
+                    link.Worker.Admission.ObserveNativeFrame(frame, connection.Id);
+                }
+                if (Revisions?.Status.State == CodexProfileRevisionState.Pending &&
+                    (!isRequestOrEvent || method.ValueEquals("turn/completed") || method.ValueEquals("thread/status/changed")))
+                    NativeIdleBoundary?.Invoke(this, EventArgs.Empty);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or WebSocketException or OperationCanceledException or
+            InvalidOperationException or UnauthorizedAccessException or JsonException)
+        {
+            // A native close is handled by the lifecycle state below.
+        }
+        finally
+        {
+            if (!link.IsRetiring)
+            {
+                link.Worker.Admission.MarkTransportUnverifiedIfOutstanding(connection.Id);
+                connection.Cancel();
+            }
         }
     }
 
@@ -439,7 +530,8 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         }
     }
 
-    private sealed record Worker(CodexNativeWebSocket Native, CodexDesktopThreadScope Scope, CodexProfileRevision Revision) : IAsyncDisposable
+    private sealed record Worker(CodexNativeWebSocket Native, CodexDesktopThreadScope Scope,
+        CodexProfileRevision Revision, string? DefaultModel) : IAsyncDisposable
     {
         public CodexDesktopBackendAdmission Admission { get; } = new();
         public TaskCompletionSource DesktopReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -451,18 +543,116 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         }
     }
 
-    private sealed class Connection(WebSocket desktop, ClientWebSocket native, Worker worker, CancellationToken request, CancellationToken stopping) : IDisposable
+    private sealed record ConnectionSnapshot(JsonElement InitializeParameters, bool SendsInitialized, Guid[] Threads);
+
+    private sealed class Connection(WebSocket desktop, CancellationToken request, CancellationToken stopping) : IAsyncDisposable
     {
         private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(request, stopping);
         private readonly SemaphoreSlim _desktopWrite = new(1, 1);
-        private readonly SemaphoreSlim _nativeWrite = new(1, 1);
+        private readonly SemaphoreSlim _retire = new(1, 1);
+        private readonly object _state = new();
+        private readonly HashSet<Guid> _subscriptions = [];
+        private TaskCompletionSource<NativeLink> _available = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private NativeLink? _native;
+        private JsonElement _initializeParameters;
+        private string? _initializeRequest;
+        private bool _initializeAccepted;
+        private bool _initialized;
         public Guid Id { get; } = Guid.NewGuid();
-        public string? InitializeRequest { get; set; }
         public WebSocket Desktop { get; } = desktop;
-        public ClientWebSocket Native { get; } = native;
-        public Worker Worker { get; } = worker;
         public CancellationToken Token => _stop.Token;
         public bool IsCancelled => _stop.IsCancellationRequested;
+
+        public bool ObserveDesktopInitialization(JsonElement frame)
+        {
+            if (!frame.TryGetProperty("method", out var method)) return false;
+            lock (_state)
+            {
+                if (method.ValueEquals("initialize") && frame.TryGetProperty("id", out var id) &&
+                    frame.TryGetProperty("params", out var parameters))
+                {
+                    _initializeRequest = id.GetRawText();
+                    _initializeParameters = parameters.Clone();
+                }
+
+                if (!method.ValueEquals("initialized")) return false;
+                _initialized = true;
+                return true;
+            }
+        }
+
+        public bool ObserveNativeInitialization(JsonElement frame)
+        {
+            lock (_state)
+            {
+                if (_initializeAccepted || !frame.TryGetProperty("id", out var id) || id.GetRawText() != _initializeRequest ||
+                    !frame.TryGetProperty("result", out _)) return false;
+                _initializeAccepted = true;
+                return true;
+            }
+        }
+
+        public void SetSubscription(Guid thread, bool subscribed)
+        {
+            lock (_state)
+            {
+                if (subscribed) _subscriptions.Add(thread);
+                else _subscriptions.Remove(thread);
+            }
+        }
+
+        public ConnectionSnapshot? Snapshot()
+        {
+            lock (_state)
+                return _initializeAccepted && _native is not null && _initializeParameters.ValueKind == JsonValueKind.Object
+                    ? new(_initializeParameters, _initialized, _subscriptions.ToArray()) : null;
+        }
+
+        public Task<NativeLink> WaitForNativeAsync()
+        {
+            lock (_state) return _available.Task.WaitAsync(Token);
+        }
+
+        public bool AttachNative(Worker worker, ClientWebSocket socket, Func<Connection, NativeLink, Task> forward)
+        {
+            lock (_state)
+            {
+                if (IsCancelled || _native is not null) return false;
+                var link = new NativeLink(socket, worker, Token);
+                _native = link;
+                link.Receive = forward(this, link);
+                _available.SetResult(link);
+                return true;
+            }
+        }
+
+        public Task DetachNativeAsync() => RetireNativeAsync(rebind: true);
+
+        private async Task RetireNativeAsync(bool rebind)
+        {
+            await _retire.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                NativeLink? link;
+                lock (_state)
+                {
+                    link = _native;
+                    _native = null;
+                    if (link is not null && rebind)
+                    {
+                        _available = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                        link.BeginRetirement();
+                    }
+                }
+
+                if (link is not null) await link.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _retire.Release();
+            }
+        }
+
         public void Cancel()
         {
             try { _stop.Cancel(); }
@@ -476,24 +666,64 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             finally { _desktopWrite.Release(); }
         }
 
-        public async Task SendNativeAsync(ReadOnlyMemory<byte> frame)
-        {
-            await _nativeWrite.WaitAsync(Token).ConfigureAwait(false);
-            try { await Native.SendAsync(frame, WebSocketMessageType.Text, true, Token).ConfigureAwait(false); }
-            finally { _nativeWrite.Release(); }
-        }
-
         public Task RejectAsync(JsonElement frame, string message) => frame.TryGetProperty("id", out var id)
             ? SendDesktopAsync(JsonSerializer.SerializeToUtf8Bytes(new { id, error = new { code = -32600, message } }))
             : Task.CompletedTask;
 
-        public void Dispose()
+        public async ValueTask DisposeAsync()
         {
-            Desktop.Dispose();
-            Native.Dispose();
-            _desktopWrite.Dispose();
-            _nativeWrite.Dispose();
-            _stop.Dispose();
+            Cancel();
+            try { await RetireNativeAsync(rebind: false).ConfigureAwait(false); }
+            finally
+            {
+                Desktop.Dispose();
+                _desktopWrite.Dispose();
+                _stop.Dispose();
+            }
+        }
+    }
+
+    private sealed class NativeLink : IAsyncDisposable
+    {
+        private readonly CancellationTokenSource _stop;
+        private readonly SemaphoreSlim _write = new(1, 1);
+        private int _retiring;
+
+        public NativeLink(ClientWebSocket socket, Worker worker, CancellationToken lifetime)
+        {
+            Socket = socket;
+            Worker = worker;
+            _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+            Token = _stop.Token;
+        }
+
+        public ClientWebSocket Socket { get; }
+        public Worker Worker { get; }
+        public CancellationToken Token { get; }
+        public Task Receive { get; set; } = Task.CompletedTask;
+        public bool IsRetiring => Volatile.Read(ref _retiring) != 0;
+        public void BeginRetirement() => Volatile.Write(ref _retiring, 1);
+
+        public async Task SendAsync(ReadOnlyMemory<byte> frame)
+        {
+            await _write.WaitAsync(Token).ConfigureAwait(false);
+            try { await Socket.SendAsync(frame, WebSocketMessageType.Text, true, Token).ConfigureAwait(false); }
+            finally { _write.Release(); }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await _stop.CancelAsync().ConfigureAwait(false);
+                await Receive.ConfigureAwait(false);
+            }
+            finally
+            {
+                Socket.Dispose();
+                _write.Dispose();
+                _stop.Dispose();
+            }
         }
     }
 }

@@ -34,7 +34,7 @@ public sealed class CodexDesktopProfileFolderAttachment
 
         var transport = new CodexDesktopDebugTransport();
         var targets = await transport.GetTargetsAsync(endpoint, cancellationToken).ConfigureAwait(false);
-        var attached = await transport.AttachToMainRendererAsync(endpoint, targets, cancellationToken).ConfigureAwait(false);
+        var attached = await transport.AttachToProfileFolderRendererAsync(endpoint, targets, cancellationToken).ConfigureAwait(false);
         if (attached.Session is not { } session)
         {
             return new(CodexDesktopExtensionResultState.Rejected, attached.DiagnosticCode);

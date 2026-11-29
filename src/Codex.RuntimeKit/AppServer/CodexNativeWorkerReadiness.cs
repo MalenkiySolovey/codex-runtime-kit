@@ -17,8 +17,12 @@ public static class CodexNativeWorkerIdleProbe
     /// Call while holding the admission gate for this worker and after its outstanding requests have settled.
     /// The result applies only while that gate is held.
     /// </summary>
-    public static async Task<CodexNativeWorkerReadiness> ProbeAsync(ICodexAppServerRequests worker,
-        CodexThreadBindings bindings, Guid profileId, CancellationToken cancellationToken = default)
+    public static Task<CodexNativeWorkerReadiness> ProbeAsync(ICodexAppServerRequests worker,
+        CodexThreadBindings bindings, Guid profileId, CancellationToken cancellationToken = default) =>
+        ProbeAsync(worker, bindings, profileId, cancellationToken, durableWorkspace: null);
+
+    internal static async Task<CodexNativeWorkerReadiness> ProbeAsync(ICodexAppServerRequests worker,
+        CodexThreadBindings bindings, Guid profileId, CancellationToken cancellationToken, CodexManagedWorkspace? durableWorkspace)
     {
         ArgumentNullException.ThrowIfNull(worker);
         ArgumentNullException.ThrowIfNull(bindings);
@@ -44,6 +48,11 @@ public static class CodexNativeWorkerIdleProbe
                     var status = thread.GetProperty("status").GetProperty("type").GetString();
                     if (status == "active") return CodexNativeWorkerReadiness.Busy;
                     if (status != "idle") return CodexNativeWorkerReadiness.Unverified;
+                    if (durableWorkspace is not null && (!thread.TryGetProperty("path", out var rollout) ||
+                        rollout.GetString() is not { } path || !File.Exists(durableWorkspace.ResolveRolloutPath(path))))
+                    {
+                        return CodexNativeWorkerReadiness.Unverified;
+                    }
 
                     var queue = await worker.RequestAsync("thread/queue/list", new { threadId, limit = 1 },
                         cancellationToken: cancellationToken).ConfigureAwait(false);

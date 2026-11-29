@@ -18,7 +18,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
     };
 
     private readonly object _sync = new();
-    private readonly Dictionary<(Guid Connection, string Id), (string Method, Guid? Thread)> _requests = [];
+    private readonly Dictionary<(Guid Connection, string Id), PendingRequest> _requests = [];
+    private readonly Dictionary<Guid, ModelSelection> _selections = [];
     private readonly Dictionary<Guid, CodexTurnLease> _turns = [];
     private bool _disposed;
 
@@ -49,7 +50,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             return false;
         }
 
-        if (IsExecutionBoundary(method) && (!HasBoundRoute(parameters) || !HasBoundModel(parameters))) return false;
+        if (IsExecutionBoundary(method) && (!HasBoundRoute(parameters) || !HasBoundModel(parameters, thread))) return false;
         if (!frame.TryGetProperty("id", out var id)) return true;
 
         lock (_sync)
@@ -70,14 +71,15 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 }
             }
 
-            _requests[key] = (method, thread);
+            _requests[key] = new(method, thread, IsExecutionBoundary(method)
+                ? new(ReadString(parameters, "model"), ReadString(parameters, "effort")) : default);
             return true;
         }
     }
 
     public ReadOnlyMemory<byte> ApplyResumeDefault(JsonElement frame, ReadOnlyMemory<byte> payload)
     {
-        if (defaultModel is null || !frame.TryGetProperty("method", out var method) ||
+        if (!frame.TryGetProperty("method", out var method) ||
             !method.ValueEquals("thread/resume") || !frame.TryGetProperty("params", out var parameters) ||
             parameters.ValueKind != JsonValueKind.Object ||
             parameters.TryGetProperty("model", out var selected) && selected.ValueKind != JsonValueKind.Null)
@@ -85,13 +87,17 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             return payload;
         }
 
+        var model = ReadId(parameters, "threadId") is { } thread ? GetSelection(thread).Model ?? defaultModel : defaultModel;
+        if (model is null) return payload;
+
         // Native resume otherwise restores a model saved in the rollout before the profile revision changed.
         var request = JsonNode.Parse(payload.Span)!;
-        request["params"]!["model"] = defaultModel;
+        request["params"]!["model"] = model;
         return JsonSerializer.SerializeToUtf8Bytes(request);
     }
 
-    public ReadOnlyMemory<byte>? InspectNativeFrame(JsonElement frame, ReadOnlyMemory<byte> payload, Guid connection = default)
+    public ReadOnlyMemory<byte>? InspectNativeFrame(JsonElement frame, ReadOnlyMemory<byte> payload,
+        Guid connection = default, Action<Guid, bool>? setSubscription = null)
     {
         lock (_sync)
         {
@@ -102,6 +108,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 var thread = ReadId(parameters, "threadId") ?? ReadThreadId(parameters);
                 if (thread is { } notified && !Owns(notified)) return null;
                 if (thread is { } completed && method.ValueEquals("turn/completed")) ReleaseTurn(completed);
+                if (thread is { } released && (method.ValueEquals("thread/closed") || method.ValueEquals("thread/archived")))
+                    setSubscription?.Invoke(released, false);
                 return payload;
             }
 
@@ -119,10 +127,15 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             {
                 var created = ReadThreadId(result) ?? throw new InvalidDataException("The native new thread ID is absent.");
                 bindings.BindNativeThread(created, revision, request.Thread);
+                RecordSelection(created, ConfirmThreadSelection(request.Selection, result));
+                setSubscription?.Invoke(created, true);
             }
-            else if (request.Method == "thread/resume" && ReadThreadId(result) != request.Thread)
+            else if (request.Method == "thread/resume")
             {
-                throw new InvalidDataException("The native resume returned a different thread.");
+                if (request.Thread is not { } resumed || ReadThreadId(result) != resumed)
+                    throw new InvalidDataException("The native resume returned a different thread.");
+                RecordSelection(resumed, ConfirmThreadSelection(request.Selection, result));
+                setSubscription?.Invoke(resumed, true);
             }
             else if (request.Method is "thread/list" or "thread/loaded/list")
             {
@@ -138,8 +151,31 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
 
                 return JsonSerializer.SerializeToUtf8Bytes(response);
             }
+            else if ((request.Method is "thread/unsubscribe" or "thread/archive") && request.Thread is { } released)
+            {
+                setSubscription?.Invoke(released, false);
+            }
+            else if (request.Method == "turn/start" && request.Thread is { } started)
+            {
+                RecordSelection(started, request.Selection);
+            }
 
             return payload;
+        }
+    }
+
+    internal ModelSelection GetSelection(Guid thread)
+    {
+        lock (_sync) return _selections.GetValueOrDefault(thread);
+    }
+
+    internal void RecordSelection(Guid thread, ModelSelection selection)
+    {
+        if (selection is { Model: null, Effort: null }) return;
+        lock (_sync)
+        {
+            var previous = _selections.GetValueOrDefault(thread);
+            _selections[thread] = new(selection.Model ?? previous.Model, selection.Effort ?? previous.Effort);
         }
     }
 
@@ -159,6 +195,13 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
     private static Guid? ReadThreadId(JsonElement value) =>
         value.ValueKind == JsonValueKind.Object && value.TryGetProperty("thread", out var thread) ? ReadId(thread, "id") : null;
 
+    private static string? ReadString(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.String
+            ? property.GetString() : null;
+
+    private static ModelSelection ConfirmThreadSelection(ModelSelection selection, JsonElement result) =>
+        ReadString(result, "model") is { } effective && effective != selection.Model ? selection with { Model = null } : selection;
+
     private bool HasBoundRoute(JsonElement parameters)
     {
         if (parameters.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return true;
@@ -173,20 +216,19 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             config.ValueKind == JsonValueKind.Object && !config.EnumerateObject().Any();
     }
 
-    private bool HasBoundModel(JsonElement parameters)
+    private bool HasBoundModel(JsonElement parameters, Guid? thread)
     {
         if (revision.CatalogPath is null || parameters.ValueKind != JsonValueKind.Object) return true;
-        var model = parameters.TryGetProperty("model", out var requestedModel) && requestedModel.ValueKind == JsonValueKind.String
-            ? requestedModel.GetString() : null;
-        var effort = parameters.TryGetProperty("effort", out var requestedEffort) && requestedEffort.ValueKind == JsonValueKind.String
-            ? requestedEffort.GetString() : null;
+        var model = ReadString(parameters, "model");
+        var effort = ReadString(parameters, "effort");
         if (model is null && effort is null) return true;
         try
         {
             CodexProfileFiles.ValidateLocalPath(revision.CatalogPath);
             var catalog = File.ReadAllBytes(revision.CatalogPath);
             if (CodexProfileRevisionStore.Hash(catalog) != revision.CatalogHash) return false;
-            CodexModelCatalog.ValidateSelection(catalog, new(model ?? defaultModel, effort, null, null));
+            var previous = thread is { } existing ? GetSelection(existing).Model : null;
+            CodexModelCatalog.ValidateSelection(catalog, new(model ?? previous ?? defaultModel, effort, null, null));
             return true;
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -208,6 +250,10 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             foreach (var lease in _turns.Values) lease.Dispose();
             _turns.Clear();
             _requests.Clear();
+            _selections.Clear();
         }
     }
+
+    private readonly record struct PendingRequest(string Method, Guid? Thread, ModelSelection Selection);
+    internal readonly record struct ModelSelection(string? Model, string? Effort);
 }
