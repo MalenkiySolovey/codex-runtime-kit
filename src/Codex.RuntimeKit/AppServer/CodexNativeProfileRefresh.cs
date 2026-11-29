@@ -67,22 +67,42 @@ public sealed class CodexNativeProfileRefresh(
             return CodexProfileRevisionState.RuntimeUnverified;
         }
 
+        return await VerifyModelViewAsync(_worker, desired, next, provider, cancellationToken).ConfigureAwait(false)
+            ? CodexProfileRevisionState.Current
+            : CodexProfileRevisionState.RuntimeUnverified;
+    }
+
+    internal static async Task<bool> VerifyWorkerAsync(ICodexAppServerRequests worker, CodexProfileRevisionStore store,
+        CodexProfileRevision revision, string workingDirectory, CancellationToken cancellationToken)
+    {
+        var expected = CodexProfileConfiguration.ReadRevisionSettings(store.ReadEffectiveConfiguration(revision));
+        var readback = await worker.RequestAsync("config/read", new { cwd = workingDirectory, includeLayers = true },
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        var provider = EffectiveProvider(readback);
+        return provider == CodexProfileConfiguration.ReadProvider(store.ReadEffectiveConfiguration(revision)) &&
+            Matches(readback, expected, expected.Keys) &&
+            await VerifyModelViewAsync(worker, revision, expected, provider, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<bool> VerifyModelViewAsync(ICodexAppServerRequests worker, CodexProfileRevision desired,
+        IReadOnlyDictionary<string, JsonElement> next, string provider, CancellationToken cancellationToken)
+    {
         var requestedModel = next.GetValueOrDefault("model");
         var requestedEffort = next.GetValueOrDefault("model_reasoning_effort");
         if (desired.CatalogPath is not null || requestedModel.ValueKind == JsonValueKind.String)
         {
-            var models = await CodexNativeModelView.ReadAsync(_worker, provider, desired.CatalogPath is not null,
+            var models = await CodexNativeModelView.ReadAsync(worker, provider, desired.CatalogPath is not null,
                 cancellationToken).ConfigureAwait(false);
             if (requestedModel.ValueKind == JsonValueKind.String && !models.Any(item => !item.Hidden &&
                     requestedModel.ValueEquals(item.Model) && (requestedEffort.ValueKind != JsonValueKind.String ||
                         item.Efforts.Any(option => requestedEffort.ValueEquals(option.Effort)))) ||
                 desired.CatalogPath is { } catalog && !MatchesNativeCatalog(models, catalog, desired.CatalogHash))
             {
-                return CodexProfileRevisionState.RuntimeUnverified;
+                return false;
             }
         }
 
-        return CodexProfileRevisionState.Current;
+        return true;
     }
 
     private static bool MatchesNativeCatalog(IReadOnlyList<CodexNativeModel> models, string catalog, string? expectedHash)
@@ -163,7 +183,7 @@ public sealed class CodexNativeProfileRefresh(
         return config.TryGetProperty("model_provider", out var provider) ? provider.GetString() ?? "openai" : "openai";
     }
 
-    private static bool Matches(JsonElement readback, IReadOnlyDictionary<string, JsonElement> values, string[] keys)
+    private static bool Matches(JsonElement readback, IReadOnlyDictionary<string, JsonElement> values, IEnumerable<string> keys)
     {
         var config = readback.GetProperty("config");
         return keys.All(key => ConfigEquals(values.GetValueOrDefault(key), config.TryGetProperty(key, out var value) ? value : default));

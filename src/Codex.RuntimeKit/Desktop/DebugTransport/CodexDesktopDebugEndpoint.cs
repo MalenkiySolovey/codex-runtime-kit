@@ -213,17 +213,26 @@ public sealed class WindowsCodexDesktopListenerOwnerResolver : ICodexDesktopList
 {
     private const int ErrorInsufficientBuffer = 122;
     private const int TcpTableOwnerPidListener = 3;
+    private const int TcpTableOwnerPidConnections = 4;
     private const uint TcpStateListen = 2;
+    private const uint TcpStateEstablished = 5;
 
-    public int? GetLoopbackListenerOwnerProcessId(int port)
+    public int? GetLoopbackListenerOwnerProcessId(int port) =>
+        FindLoopbackOwner(port, null);
+
+    internal int? GetLoopbackClientProcessId(int clientPort, int serverPort) =>
+        FindLoopbackOwner(clientPort, serverPort);
+
+    private static int? FindLoopbackOwner(int port, int? remotePort)
     {
-        if (!OperatingSystem.IsWindows() || port is < 1 or > 65535)
+        if (!OperatingSystem.IsWindows() || port is < 1 or > 65535 || remotePort is < 1 or > 65535)
         {
             return null;
         }
 
+        var table = remotePort is null ? TcpTableOwnerPidListener : TcpTableOwnerPidConnections;
         var size = 0;
-        var status = GetExtendedTcpTable(IntPtr.Zero, ref size, true, 2, TcpTableOwnerPidListener, 0);
+        var status = GetExtendedTcpTable(IntPtr.Zero, ref size, false, 2, table, 0);
         if (status != ErrorInsufficientBuffer || size <= 0 || size > 16 * 1024 * 1024)
         {
             return null;
@@ -232,7 +241,7 @@ public sealed class WindowsCodexDesktopListenerOwnerResolver : ICodexDesktopList
         var buffer = Marshal.AllocHGlobal(size);
         try
         {
-            status = GetExtendedTcpTable(buffer, ref size, true, 2, TcpTableOwnerPidListener, 0);
+            status = GetExtendedTcpTable(buffer, ref size, false, 2, table, 0);
             if (status != 0)
             {
                 return null;
@@ -240,13 +249,17 @@ public sealed class WindowsCodexDesktopListenerOwnerResolver : ICodexDesktopList
 
             var count = Marshal.ReadInt32(buffer);
             var rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
-            var targetPort = unchecked((uint)(ushort)System.Net.IPAddress.HostToNetworkOrder((short)port));
+            if (count < 0 || count > (size - sizeof(int)) / rowSize) return null;
+            var targetPort = NetworkPort(port);
+            var peerPort = remotePort is { } peer ? NetworkPort(peer) : 0;
             var loopbackAddress = BitConverter.ToUInt32(System.Net.IPAddress.Loopback.GetAddressBytes(), 0);
             for (var index = 0; index < count; index++)
             {
                 var rowPointer = IntPtr.Add(buffer, sizeof(int) + index * rowSize);
                 var row = Marshal.PtrToStructure<MibTcpRowOwnerPid>(rowPointer);
-                if (row.State == TcpStateListen && row.LocalAddress == loopbackAddress && row.LocalPort == targetPort)
+                if (row.LocalAddress == loopbackAddress && row.LocalPort == targetPort &&
+                    (remotePort is null ? row.State == TcpStateListen :
+                        row.State == TcpStateEstablished && row.RemoteAddress == loopbackAddress && row.RemotePort == peerPort))
                 {
                     return unchecked((int)row.OwningProcessId);
                 }
@@ -259,6 +272,9 @@ public sealed class WindowsCodexDesktopListenerOwnerResolver : ICodexDesktopList
             Marshal.FreeHGlobal(buffer);
         }
     }
+
+    private static uint NetworkPort(int port) =>
+        unchecked((uint)(ushort)System.Net.IPAddress.HostToNetworkOrder((short)port));
 
     public bool ProcessExecutableMatches(int processId, string expectedExecutablePath)
     {

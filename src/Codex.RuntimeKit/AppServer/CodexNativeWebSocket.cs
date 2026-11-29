@@ -1,0 +1,217 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Desktop.DebugTransport;
+using Codex.RuntimeKit.Lifecycle;
+using Microsoft.Win32.SafeHandles;
+
+namespace Codex.RuntimeKit.AppServer;
+
+/// <summary>One caller-owned native worker and its capability-authenticated loopback transport.</summary>
+internal sealed class CodexNativeWebSocket : IAsyncDisposable
+{
+    private readonly Process _process;
+    private readonly DateTimeOffset _startedAt;
+    private readonly string _executable;
+    private readonly string _token;
+    private readonly int _port;
+    private readonly IAppServerProcessLifecycleObserver? _observer;
+    private readonly WindowsCodexDesktopListenerOwnerResolver _identity = new();
+    private SafeFileHandle? _job;
+
+    private CodexNativeWebSocket(Process process, DateTimeOffset startedAt, string executable, string token, int port,
+        IAppServerProcessLifecycleObserver? observer)
+    {
+        _process = process;
+        _startedAt = startedAt;
+        _executable = executable;
+        _token = token;
+        _port = port;
+        _observer = observer;
+    }
+
+    private bool IsOwned => !_process.HasExited && CodexProcessLifecycle.TryGetStartTime(_process) == _startedAt &&
+        CodexProfileRevisionStore.PathEquals(CodexProcessLifecycle.TryGetExecutablePath(_process), _executable);
+
+    public static async Task<CodexNativeWebSocket> StartAsync(AppServerClientOptions options, CancellationToken cancellationToken)
+    {
+        CodexProfileFiles.ValidateLocalPath(options.ExecutablePath);
+        CodexProfileFiles.ValidateLocalPath(options.CodexHome);
+        var reservation = new TcpListener(IPAddress.Loopback, 0);
+        reservation.Start();
+        var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+        reservation.Stop();
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var start = CodexAppServerClient.CreateStartInfo(options, $"ws://127.0.0.1:{port}");
+        start.ArgumentList.Add("--ws-auth");
+        start.ArgumentList.Add("capability-token");
+        start.ArgumentList.Add("--ws-token-sha256");
+        start.ArgumentList.Add(CodexProfileRevisionStore.Hash(Encoding.UTF8.GetBytes(token)));
+        start.Environment.Remove("CODEX_SWITCHBOARD_API_KEY");
+        start.Environment.Remove("OPENAI_BASE_URL");
+        start.Environment.Remove("CODEX_SQLITE_HOME");
+        if (options.SqliteHome is { } sqliteHome) start.Environment["CODEX_SQLITE_HOME"] = sqliteHome;
+
+        CodexNativeWebSocket? owned = null;
+        try
+        {
+            using (options.ProcessLifecycleObserver is { } observer
+                ? await observer.AcquireStartLeaseAsync(cancellationToken).ConfigureAwait(false)
+                : null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var process = Process.Start(start) ?? throw new IOException("Windows did not start the Codex App Server.");
+                try
+                {
+                    if (CodexProcessLifecycle.TryGetStartTime(process) is not { } startedAt ||
+                        !CodexProfileRevisionStore.PathEquals(CodexProcessLifecycle.TryGetExecutablePath(process), options.ExecutablePath))
+                    {
+                        throw new IOException("The started Codex worker identity could not be verified.");
+                    }
+
+                    owned = new(process, startedAt, options.ExecutablePath, token, port, options.ProcessLifecycleObserver);
+                    owned._job = CodexNativeWorkerJob.Attach(process);
+                    options.ProcessLifecycleObserver?.RegisterStartedProcess(process);
+                    process.BeginOutputReadLine();
+                    process.BeginErrorReadLine();
+                }
+                finally
+                {
+                    if (owned is null) process.Dispose();
+                }
+            }
+
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            wait.CancelAfter(options.ProcessStartTimeout);
+            while (owned.IsOwned)
+            {
+                var listener = owned._identity.GetLoopbackListenerOwnerProcessId(port);
+                if (listener == owned._process.Id) return owned;
+                if (listener is not null) break;
+                await Task.Delay(200, wait.Token).ConfigureAwait(false);
+            }
+
+            throw new IOException("The local App Server listener did not belong to the started worker.");
+        }
+        catch
+        {
+            if (owned is not null) await owned.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    public async Task<ClientWebSocket> ConnectAsync(CancellationToken cancellationToken)
+    {
+        VerifyListener();
+        var socket = new ClientWebSocket();
+        socket.Options.Proxy = null;
+        socket.Options.SetRequestHeader("Authorization", "Bearer " + _token);
+        try
+        {
+            await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{_port}"), cancellationToken).ConfigureAwait(false);
+            VerifyListener();
+            return socket;
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    private void VerifyListener()
+    {
+        if (!IsOwned || _identity.GetLoopbackListenerOwnerProcessId(_port) != _process.Id)
+            throw new IOException("The owned Codex worker listener could not be verified.");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            _process.StandardInput.Close();
+            if (IsOwned)
+            {
+                // The standalone WebSocket listener has no shutdown RPC. The owner verifies the
+                // idle boundary before retiring a worker and waits for its exact process to exit.
+                _process.Kill(entireProcessTree: false);
+                await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            }
+
+            if (!_process.HasExited) throw new IOException("Could not confirm that the owned Codex worker exited.");
+            _observer?.UnregisterExitedProcess(_process.Id);
+        }
+        finally
+        {
+            _job?.Dispose();
+            _process.Dispose();
+        }
+    }
+}
+
+internal sealed class CodexNativeWebSocketRequests(ClientWebSocket socket) : ICodexAppServerRequests, IDisposable
+{
+    private int _requestId;
+
+    public async Task InitializeAsync(CancellationToken cancellationToken)
+    {
+        await RequestAsync("initialize", new
+        {
+            clientInfo = new { name = "codex_runtime_kit_control", version = "1.0.0" },
+            capabilities = new { experimentalApi = true },
+        }, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await socket.SendAsync("{\"method\":\"initialized\"}"u8.ToArray(), WebSocketMessageType.Text, true,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<JsonElement> RequestAsync(string method, object? parameters = null, TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(20));
+        var id = checked(++_requestId);
+        var message = JsonSerializer.SerializeToUtf8Bytes(new { id, method, @params = parameters });
+        await socket.SendAsync(message, WebSocketMessageType.Text, true, deadline.Token).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        while (await CodexNativeSocketMessage.ReadAsync(socket, buffer, deadline.Token).ConfigureAwait(false) is { } payload)
+        {
+            using var response = JsonDocument.Parse(payload);
+            var data = response.RootElement;
+            if (!data.TryGetProperty("id", out var responseId) || responseId.ValueKind != JsonValueKind.Number ||
+                !responseId.TryGetInt32(out var number) || number != id)
+                continue;
+            if (data.TryGetProperty("result", out var result)) return result.Clone();
+            throw new IOException("The native worker could not confirm the requested operation.");
+        }
+
+        throw new EndOfStreamException("The owned App Server closed its control connection.");
+    }
+
+    public void Dispose() => socket.Dispose();
+}
+
+internal static class CodexNativeSocketMessage
+{
+    public static async Task<ReadOnlyMemory<byte>?> ReadAsync(WebSocket source, MemoryStream body, CancellationToken cancellationToken)
+    {
+        var buffer = new byte[16 * 1024];
+        body.SetLength(0);
+        ValueWebSocketReceiveResult fragment;
+        do
+        {
+            fragment = await source.ReceiveAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+            if (fragment.MessageType == WebSocketMessageType.Close) return null;
+            if (fragment.MessageType != WebSocketMessageType.Text || body.Length + fragment.Count > 32 * 1024 * 1024)
+                throw new IOException("Unexpected native App Server frame.");
+            body.Write(buffer, 0, fragment.Count);
+        }
+        while (!fragment.EndOfMessage);
+
+        return body.GetBuffer().AsMemory(0, checked((int)body.Length));
+    }
+}

@@ -1,0 +1,46 @@
+using System.Text.Json;
+using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Desktop.Lifecycle;
+using Codex.RuntimeKit.Lifecycle;
+using Codex.RuntimeKit.Tests.TestSupport;
+
+namespace Codex.RuntimeKit.Tests;
+
+public sealed class CodexDesktopThreadScopeTests
+{
+    [Fact]
+    public void SharedWorkspaceAdmitsOnlyBoundThreadsAndRetainsTheActiveWriter()
+    {
+        using var directory = new TemporaryDirectory();
+        var owner = Guid.NewGuid();
+        var foreign = Guid.NewGuid();
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        var ownerThread = Guid.NewGuid();
+        var foreignThread = Guid.NewGuid();
+        bindings.BindNativeThread(ownerThread, owner);
+        bindings.BindNativeThread(foreignThread, foreign);
+        using var scope = new CodexDesktopThreadScope(bindings, Revision(owner), "openai", null, Guid.NewGuid());
+
+        Assert.False(scope.TryAdmit(Request(1, "thread/resume", new { threadId = foreignThread })));
+        Assert.False(scope.TryAdmit(Request(2, "thread/resume", new { threadId = ownerThread, modelProvider = "another" })));
+        Assert.True(scope.TryAdmit(Request(3, "thread/list", new { })));
+
+        var list = JsonSerializer.SerializeToElement(new { id = 3, result = new { data = new[] { new { id = ownerThread }, new { id = foreignThread } } } });
+        using var response = JsonDocument.Parse(scope.InspectNativeFrame(list, JsonSerializer.SerializeToUtf8Bytes(list))!.Value);
+        Assert.Equal(ownerThread, response.RootElement.GetProperty("result").GetProperty("data")[0].GetProperty("id").GetGuid());
+        Assert.Single(response.RootElement.GetProperty("result").GetProperty("data").EnumerateArray());
+
+        Assert.True(scope.TryAdmit(Request(4, "turn/start", new { threadId = ownerThread })));
+        Assert.ThrowsAny<IOException>(() => bindings.AcquireThreadWriter(ownerThread, owner));
+        Assert.True(scope.TryAdmit(Request(5, "turn/interrupt", new { threadId = ownerThread })));
+        var completed = JsonSerializer.SerializeToElement(new { method = "turn/completed", @params = new { threadId = ownerThread } });
+        Assert.NotNull(scope.InspectNativeFrame(completed, JsonSerializer.SerializeToUtf8Bytes(completed)));
+        using var writer = bindings.AcquireThreadWriter(ownerThread, owner);
+    }
+
+    private static CodexProfileRevision Revision(Guid profileId) =>
+        new(profileId, profileId, "credential", "route", "runtime", "source", "config", null, null, "config.toml", "revision");
+
+    private static JsonElement Request(int id, string method, object parameters) =>
+        JsonSerializer.SerializeToElement(new { id, method, @params = parameters });
+}

@@ -171,6 +171,9 @@ public static class CodexProfileConfiguration
             .ToDictionary(entry => entry.Key, entry => System.Text.Json.JsonSerializer.SerializeToElement(entry.Value), StringComparer.Ordinal);
     }
 
+    internal static string ReadProvider(string source) =>
+        Parse(source).TryGetValue("model_provider", out var provider) && provider is string id ? id : "openai";
+
     public static void ValidateLaunchArguments(IEnumerable<string> arguments)
     {
         ArgumentNullException.ThrowIfNull(arguments);

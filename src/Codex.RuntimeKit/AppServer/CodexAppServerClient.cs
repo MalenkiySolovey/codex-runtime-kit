@@ -370,34 +370,37 @@ public sealed class CodexAppServerClient : ICodexAppServerClient
         }
     }
 
-    private ProcessStartInfo CreateStartInfo()
+    private ProcessStartInfo CreateStartInfo() => CreateStartInfo(
+        _options, _options.ExplicitStdioListener ? "stdio://" : null);
+
+    internal static ProcessStartInfo CreateStartInfo(AppServerClientOptions options, string? listener)
     {
         var startInfo = new ProcessStartInfo
         {
-            FileName = _options.ExecutablePath,
+            FileName = options.ExecutablePath,
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
-            WorkingDirectory = _options.WorkingDirectory ?? _options.CodexHome,
+            WorkingDirectory = options.WorkingDirectory ?? options.CodexHome,
             StandardOutputEncoding = Utf8NoBom,
             StandardErrorEncoding = Utf8NoBom,
             StandardInputEncoding = Utf8NoBom,
         };
-        foreach (var argument in _options.ExecutableArgumentPrefix)
+        foreach (var argument in options.ExecutableArgumentPrefix)
         {
             startInfo.ArgumentList.Add(argument);
         }
         startInfo.ArgumentList.Add("app-server");
-        if (_options.ExplicitStdioListener)
+        if (listener is not null)
         {
             startInfo.ArgumentList.Add("--listen");
-            startInfo.ArgumentList.Add("stdio://");
+            startInfo.ArgumentList.Add(listener);
         }
-        startInfo.Environment["CODEX_HOME"] = _options.CodexHome;
-        if (_options.SqliteHome is { } sqliteHome) startInfo.Environment["CODEX_SQLITE_HOME"] = sqliteHome;
-        if (_options.TemporaryDirectory is { } temporaryDirectory)
+        startInfo.Environment["CODEX_HOME"] = options.CodexHome;
+        if (options.SqliteHome is { } sqliteHome) startInfo.Environment["CODEX_SQLITE_HOME"] = sqliteHome;
+        if (options.TemporaryDirectory is { } temporaryDirectory)
         {
             startInfo.Environment["TEMP"] = temporaryDirectory;
             startInfo.Environment["TMP"] = temporaryDirectory;

@@ -4,7 +4,7 @@
 
 - Target framework: `net10.0`
 - Package ID: `Codex.RuntimeKit`
-- Package version: `0.1.0-preview.7`
+- Package version: `0.1.0-preview.8`
 - Dependencies: Esprima 3.0.6 and Tomlyn 2.10.1
 
 The library owns runtime discovery, the app-server transport, and Desktop app control. The host keeps account selection, credential storage, routing policy, application settings, UI, and application process registries.
@@ -31,7 +31,7 @@ Compatibility rules are explicit version ranges with a renderer-contract identif
 
 ## Managed lifecycle and CDP
 
-`CodexDesktopManagedLauncher` requires explicit consent, revalidates the MSIX identity, and refuses to start when it cannot determine whether an official app process already exists. By default it also refuses when one is running. A separate isolated instance is possible only when the caller explicitly sets `AllowConcurrentIsolatedInstance`; the existing instance is never redirected, closed, or reconfigured. Each managed launch uses a new per-run renderer profile and a distinct per-run `CODEX_HOME`, loopback-only CDP, and an ephemeral port. Set `ManagedProfileRoot` when the profile must live on a chosen volume; both data paths are placed beneath that root. It strips inherited `OPENAI_API_KEY` and `CODEX_API_KEY` variables. The returned session can request a graceful window close; RuntimeKit never force-terminates a process.
+`CodexDesktopManagedLauncher` requires explicit consent, revalidates the MSIX identity, and checks for an existing official app process. An additional instance requires `AllowConcurrentIsolatedInstance`. Each launch uses a distinct renderer profile and `CODEX_HOME`, with CDP limited to an ephemeral loopback port. Set `ManagedProfileRoot` to choose where those two directories are created. The launcher strips inherited API credentials. Its Desktop session requests graceful window closure.
 
 `CodexDesktopParentLifetime` clears inherited development lifetime settings from managed launch environments. On the verified Windows build `26.1117.4957.0`, a caller can explicitly bind a new launch to an owned supervisor process. The installed app uses its development parent-liveness option to request a normal Quit when that process exits. The caller owns the supervisor and must observe the actual Desktop process exit.
 
@@ -89,6 +89,10 @@ For the bundled usage surface, construct `CodexDesktopNativeUsagePackage` with a
 `CodexManagedWorkspace.PrepareWorker` prepares runtime options for a caller-owned worker. All workers under the same authorized workspace use its canonical `CODEX_HOME`, `sqlite_home`, rollouts and SQLite sidecars. Acquire the workspace startup lease through native initialization and use a compatible runtime. Use the private worker directory for logs and temporary data. Materialize API authorization through the injected revision-scoped credential command. Keep OAuth authorization in the bound process. Shared policy, project trust and resource installation remain native. Disable account-specific memories when using the common workspace.
 
 `CodexThreadBindings` stores only thread ownership and optional native continuation lineage. Resolve the binding before exposing a native thread operation. Use its writer and turn leases together with Codex's writer locks. Store and read chat content through native APIs. Native filesystem visibility within a workspace does not enforce authorization between profiles.
+
+`CodexManagedDesktopBackend` supplies a single bound API worker to a managed Desktop on the supported Windows Store build. Start it against an authorized `CodexManagedWorkspace`, provide it to `CodexProcessLaunchOptions.ManagedBackend`, and bind the owned Desktop process returned by the launch. The transport checks the Desktop process or its direct Electron child, and the native worker authenticates its own loopback socket. Connect the revision coordinator to `ApplyAsync` and use `NativeIdleBoundary` to request a fresh read after pending work settles.
+
+The adapter holds admission while it checks native thread ownership, active turns, queues and pending responses. A compatible replacement opens the same workspace after the previous worker exits. The worker applies its immutable revision at startup, verifies the native configuration and model view, and waits for the Desktop transport to reconnect. The host owns the Desktop window's lifecycle and disposes the backend when the session ends.
 
 `CodexDesktopProfileFolderAttachment` adds an action in the verified Codex header on Windows build `26.1120.6357.0`. The host supplies the actual bound profile. The renderer signals the folder action, and the host validates and opens the canonical directory.
 

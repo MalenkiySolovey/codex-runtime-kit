@@ -11,7 +11,10 @@ public sealed record CodexProcessLaunchOptions(
     string ExecutablePath, IReadOnlyList<string> Arguments, string WorkingDirectory, string CodexHome,
     string? SharedSqliteHome = null, Func<string?>? ReadApiKey = null, string? ApiKeyEnvironmentVariable = null,
     CodexDesktopInstallation? DesktopInstallation = null, bool EnableLoopbackDebugging = false,
-    int? DesktopSupervisorProcessId = null);
+    int? DesktopSupervisorProcessId = null)
+{
+    public CodexManagedDesktopBackend? ManagedBackend { get; init; }
+}
 
 /// <summary>Starts the selected Codex executable in a caller-owned runtime home.</summary>
 public static class CodexProcessLauncher
@@ -50,6 +53,11 @@ public static class CodexProcessLauncher
         if (apiKeyVariable is not null) startInfo.Environment.Remove(apiKeyVariable);
         CodexDesktopManagedLauncher.ConfigureProfileStart(startInfo,
             desktopInstallation is null ? null : Path.Combine(codexHome, "user-data"), enableLoopbackDebugging);
+        if (options.ManagedBackend is { } backend)
+        {
+            if (desktopInstallation is null) throw new ArgumentException("A managed Desktop backend requires a Desktop launch.", nameof(options));
+            startInfo.Environment["CODEX_APP_SERVER_WS_URL"] = backend.DesktopEndpoint.AbsoluteUri;
+        }
 
         if (apiKeyVariable is not null && !string.IsNullOrWhiteSpace(apiKey))
         {
@@ -103,11 +111,13 @@ public static class CodexProcessLauncher
             // not keep the plaintext key reachable through Process.StartInfo for
             // the lifetime of the managed session.
             if (apiKeyVariable is not null) startInfo.Environment.Remove(apiKeyVariable);
+            startInfo.Environment.Remove("CODEX_APP_SERVER_WS_URL");
             return process;
         }
         catch
         {
             if (apiKeyVariable is not null) startInfo.Environment.Remove(apiKeyVariable);
+            startInfo.Environment.Remove("CODEX_APP_SERVER_WS_URL");
             process.Dispose();
             throw;
         }

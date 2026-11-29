@@ -1,0 +1,196 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Lifecycle;
+
+namespace Codex.RuntimeKit.Desktop.Lifecycle;
+
+/// <summary>Admits one profile's native threads on an owned Desktop connection.</summary>
+internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, CodexProfileRevision revision,
+    string providerId, string? defaultModel, Guid workerId) : IDisposable
+{
+    private static readonly HashSet<string> ProtectedMethods = new(StringComparer.Ordinal)
+    {
+        "account/logout", "account/gatewayOAuth/login", "account/gatewayOAuth/cancel",
+        "modelProvider/config/write", "modelProvider/default/set", "config/batchWrite", "config/value/write",
+        "thread/inject_items", "thread/attachmentOwner/list", "thread/section/move",
+    };
+
+    private readonly object _sync = new();
+    private readonly Dictionary<(Guid Connection, string Id), (string Method, Guid? Thread)> _requests = [];
+    private readonly Dictionary<Guid, CodexTurnLease> _turns = [];
+    private bool _disposed;
+
+    public static bool IsExecutionBoundary(string? method) => method is
+        "thread/start" or "thread/resume" or "thread/fork" or "turn/start" or "review/start" or
+        "thread/compact/start" or "thread/shellCommand";
+
+    public bool TryAdmit(JsonElement frame, Guid connection = default)
+    {
+        if (!frame.TryGetProperty("method", out var name)) return true;
+        var method = name.GetString();
+        if (method is null || ProtectedMethods.Contains(method) ||
+            method.StartsWith("account/login/", StringComparison.Ordinal) ||
+            method.StartsWith("threadSection/", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var parameters = frame.TryGetProperty("params", out var value) ? value : default;
+        if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("modelProvider", out var provider) &&
+            provider.ValueKind != JsonValueKind.Null && !provider.ValueEquals(providerId)) return false;
+        var thread = ReadId(parameters, "threadId");
+        if (thread is { } scoped && !Owns(scoped)) return false;
+        if ((method.StartsWith("thread/", StringComparison.Ordinal) || method.StartsWith("turn/", StringComparison.Ordinal) ||
+            method == "review/start") && method is not ("thread/start" or "thread/list" or "thread/loaded/list") &&
+            thread is null)
+        {
+            return false;
+        }
+
+        if (IsExecutionBoundary(method) && (!HasBoundRoute(parameters) || !HasBoundModel(parameters))) return false;
+        if (!frame.TryGetProperty("id", out var id)) return true;
+
+        lock (_sync)
+        {
+            var key = (connection, id.GetRawText());
+            if (_disposed || _requests.ContainsKey(key)) return false;
+            if (method is "turn/start" or "review/start" or "thread/compact/start" or "thread/shellCommand")
+            {
+                if (thread is not { } turnThread || _turns.ContainsKey(turnThread)) return false;
+                try
+                {
+                    _turns.Add(turnThread, bindings.AcquireTurn(turnThread, revision.ProfileId, revision,
+                        revision.RevisionId, workerId, Guid.NewGuid()));
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+                {
+                    return false;
+                }
+            }
+
+            _requests[key] = (method, thread);
+            return true;
+        }
+    }
+
+    public ReadOnlyMemory<byte>? InspectNativeFrame(JsonElement frame, ReadOnlyMemory<byte> payload, Guid connection = default)
+    {
+        lock (_sync)
+        {
+            if (_disposed) return null;
+            if (frame.TryGetProperty("method", out var method))
+            {
+                if (!frame.TryGetProperty("params", out var parameters)) return payload;
+                var thread = ReadId(parameters, "threadId") ?? ReadThreadId(parameters);
+                if (thread is { } notified && !Owns(notified)) return null;
+                if (thread is { } completed && method.ValueEquals("turn/completed")) ReleaseTurn(completed);
+                return payload;
+            }
+
+            if (!frame.TryGetProperty("id", out var id) || !_requests.Remove((connection, id.GetRawText()), out var request))
+                return payload;
+            if (!frame.TryGetProperty("result", out var result))
+            {
+                if (request.Thread is { } failed && request.Method is
+                    ("turn/start" or "review/start" or "thread/compact/start" or "thread/shellCommand"))
+                    ReleaseTurn(failed);
+                return payload;
+            }
+
+            if (request.Method is "thread/start" or "thread/fork")
+            {
+                var created = ReadThreadId(result) ?? throw new InvalidDataException("The native new thread ID is absent.");
+                bindings.BindNativeThread(created, revision.ProfileId, request.Thread);
+            }
+            else if (request.Method == "thread/resume" && ReadThreadId(result) != request.Thread)
+            {
+                throw new InvalidDataException("The native resume returned a different thread.");
+            }
+            else if (request.Method is "thread/list" or "thread/loaded/list")
+            {
+                var response = JsonNode.Parse(payload.Span)!;
+                var entries = response["result"]!["data"]!.AsArray();
+                for (var index = entries.Count - 1; index >= 0; index--)
+                {
+                    var entry = entries[index];
+                    var idNode = request.Method == "thread/list" ? entry?["id"] : entry;
+                    if (!Guid.TryParse(idNode?.GetValue<string>(), out var candidate) || !Owns(candidate))
+                        entries.RemoveAt(index);
+                }
+
+                return JsonSerializer.SerializeToUtf8Bytes(response);
+            }
+
+            return payload;
+        }
+    }
+
+    private bool Owns(Guid thread)
+    {
+        try { return bindings.Resolve(thread, revision.ProfileId).ThreadId == thread; }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static Guid? ReadId(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var id) &&
+        id.ValueKind == JsonValueKind.String && id.TryGetGuid(out var parsed) && parsed != Guid.Empty ? parsed : null;
+
+    private static Guid? ReadThreadId(JsonElement value) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty("thread", out var thread) ? ReadId(thread, "id") : null;
+
+    private bool HasBoundRoute(JsonElement parameters)
+    {
+        if (parameters.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return true;
+        if (parameters.ValueKind != JsonValueKind.Object) return false;
+        foreach (var field in new[] { "path", "history" })
+        {
+            if (parameters.TryGetProperty(field, out var value) && value.ValueKind != JsonValueKind.Null) return false;
+        }
+
+        return !parameters.TryGetProperty("config", out var config) ||
+            config.ValueKind == JsonValueKind.Null ||
+            config.ValueKind == JsonValueKind.Object && !config.EnumerateObject().Any();
+    }
+
+    private bool HasBoundModel(JsonElement parameters)
+    {
+        if (revision.CatalogPath is null || parameters.ValueKind != JsonValueKind.Object) return true;
+        var model = parameters.TryGetProperty("model", out var requestedModel) && requestedModel.ValueKind == JsonValueKind.String
+            ? requestedModel.GetString() : null;
+        var effort = parameters.TryGetProperty("effort", out var requestedEffort) && requestedEffort.ValueKind == JsonValueKind.String
+            ? requestedEffort.GetString() : null;
+        if (model is null && effort is null) return true;
+        try
+        {
+            CodexProfileFiles.ValidateLocalPath(revision.CatalogPath);
+            var catalog = File.ReadAllBytes(revision.CatalogPath);
+            if (CodexProfileRevisionStore.Hash(catalog) != revision.CatalogHash) return false;
+            CodexModelCatalog.ValidateSelection(catalog, new(model ?? defaultModel, effort, null, null));
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private void ReleaseTurn(Guid thread)
+    {
+        if (_turns.Remove(thread, out var active)) active.Dispose();
+    }
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            _disposed = true;
+            foreach (var lease in _turns.Values) lease.Dispose();
+            _turns.Clear();
+            _requests.Clear();
+        }
+    }
+}
