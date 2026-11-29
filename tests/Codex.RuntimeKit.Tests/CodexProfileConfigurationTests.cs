@@ -1,0 +1,137 @@
+using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Lifecycle;
+using Codex.RuntimeKit.Tests.TestSupport;
+
+namespace Codex.RuntimeKit.Tests;
+
+public sealed class CodexProfileConfigurationTests
+{
+    [Fact]
+    public void OfficialProfilesKeepIndependentEditableTomlAndNativeCatalog()
+    {
+        using var directory = new TemporaryDirectory();
+        var profiles = Enumerable.Range(1, 3)
+            .Select(_ => new CodexProfileFiles(directory.Path, Guid.NewGuid(), hasApiCatalog: false)).ToArray();
+        const string original = "# Keep this comment\nmodel = 'native-model'\nmodel_context_window = 16384\n";
+        foreach (var profile in profiles) profile.EnsureConfiguration();
+        File.WriteAllText(profiles[0].ConfigurationPath, original);
+        profiles[0].EnsureConfiguration();
+
+        var effective = CodexProfileConfiguration.Compose(profiles[0], File.ReadAllText(profiles[0].ConfigurationPath), new(null));
+        Assert.Equal(original, File.ReadAllText(profiles[0].ConfigurationPath));
+        Assert.Equal(3, profiles.Select(profile => profile.ConfigurationPath).Distinct().Count());
+        Assert.Null(profiles[0].CatalogPath);
+        Assert.DoesNotContain("model_catalog_json", effective);
+        Assert.Equal(new("native-model", null, 16384, null), CodexProfileConfiguration.ReadModelSettings(effective));
+        Assert.Throws<InvalidDataException>(() => CodexProfileConfiguration.Compose(profiles[0],
+            "model_catalog_json = 'unrelated.json'", new(null)));
+    }
+
+    [Theory]
+    [InlineData("model_provider = 'untrusted'")]
+    [InlineData("[model_providers.route]\nbase_url = 'https://example.test/v1'")]
+    [InlineData("approval_policy = 'never'")]
+    [InlineData("model = [")]
+    [InlineData("model = false")]
+    [InlineData("model_context_window = 0")]
+    public void UntrustedOrInvalidProfileLayersAreRejected(string source)
+    {
+        using var directory = new TemporaryDirectory();
+        var profile = new CodexProfileFiles(directory.Path, Guid.NewGuid(), hasApiCatalog: false);
+        Assert.Throws<InvalidDataException>(() => CodexProfileConfiguration.Compose(profile, source, new(null)));
+    }
+
+    [Fact]
+    public void ApiCatalogKeepsExactEffortsAndSeparatesNativeUltraFromWireEffort()
+    {
+        var model = new CodexCatalogModel("same-slug", "Synthetic", ["minimal", "max", "ultra", "future-mode"],
+            "max", Ultra: new CodexUltraReasoning("v2", "max"));
+        var format = CodexModelCatalog.FormatForRuntime("0.171.0-alpha.13.2");
+        var entry = CodexModelCatalog.BuildEntry(model, format);
+        Assert.Equal(["minimal", "max", "ultra", "future-mode"], CodexModelCatalog.GetSupportedEfforts(model, format));
+        Assert.Equal("max", entry["default_reasoning_level"]);
+        Assert.Equal("v2", entry["multi_agent_version"]);
+        Assert.Equal("max", entry["multi_agent_reasoning_effort"]);
+        Assert.DoesNotContain("web_search_tool_type", entry.Keys);
+        Assert.DoesNotContain("ultra", CodexModelCatalog.GetSupportedEfforts(model with { Ultra = null }, format));
+        Assert.Throws<InvalidDataException>(() => CodexModelCatalog.BuildEntry(model, CodexModelCatalogFormat.ModelInfo));
+    }
+
+    [Fact]
+    public void NativeThreadKeepsItsOwnerAndActiveRevisionAcrossNewDefaults()
+    {
+        using var directory = new TemporaryDirectory();
+        var workspace = new CodexManagedWorkspace(directory.Path);
+        var registry = new CodexThreadBindings(workspace);
+        var profile = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var thread = Guid.NewGuid();
+        var id = Guid.NewGuid();
+        var revision = new CodexProfileRevision(profile, id, "r1", "r2", "runtime", "", "", null, null, "", "applied-1");
+        registry.BindNativeThread(thread, profile);
+        using (var turn = registry.AcquireTurn(thread, profile, revision, "applied-1", id, Guid.NewGuid()))
+        {
+            var reopened = new CodexThreadBindings(workspace);
+            Assert.Equal(profile, reopened.Resolve(thread, profile).ProfileId);
+            Assert.Throws<UnauthorizedAccessException>(() => reopened.Resolve(thread, other));
+            Assert.Throws<UnauthorizedAccessException>(() => reopened.BindNativeThread(thread, other));
+            Assert.Throws<IOException>(() => reopened.AcquireThreadWriter(thread, profile));
+            Assert.Throws<InvalidOperationException>(() =>
+                reopened.AcquireTurn(thread, profile, revision, "applied-2", id, Guid.NewGuid()));
+            Assert.Equal("applied-1", turn.Binding.Revision.RevisionId);
+        }
+
+        using var writer = registry.AcquireThreadWriter(thread, profile);
+    }
+
+    [Fact]
+    public void NativeRolloutPathRemainsCanonicalAcrossWindowsLongPathReadback()
+    {
+        using var directory = new TemporaryDirectory();
+        var workspace = new CodexManagedWorkspace(directory.Path);
+        var path = System.IO.Path.Combine(workspace.SessionsDirectory, "2026", "rollout.jsonl");
+        Assert.Equal(path, workspace.ResolveRolloutPath(path));
+        if (OperatingSystem.IsWindows())
+            Assert.Equal(path, workspace.ResolveRolloutPath(@"\\?\" + path));
+        Assert.Throws<InvalidDataException>(() => workspace.ResolveRolloutPath(path, archived: true));
+        Assert.Throws<InvalidDataException>(() =>
+            workspace.ResolveRolloutPath(System.IO.Path.Combine(directory.Path, "different-root", "rollout.jsonl")));
+    }
+
+    [Fact]
+    public async Task AdmissionKeepsTheActiveRevisionUntilLeaseEndsThenRevalidatesAuthorization()
+    {
+        var profile = Guid.NewGuid();
+        var reference = Guid.NewGuid();
+        var initial = new CodexProfileRevision(profile, reference, "credential-1", "route-1", "runtime", "", "", null, null, "", "applied-1");
+        var candidate = initial;
+        var publications = 0;
+        var coordinator = new CodexProfileRevisionCoordinator(initial, () => candidate,
+            (_, _, _) =>
+            {
+                publications++;
+                return Task.FromResult(CodexProfileRevisionState.Current);
+            });
+
+        using (var active = await coordinator.AcquireExecutionAsync())
+        {
+            candidate = initial with { RevisionId = "desired-2" };
+            await coordinator.ObserveAsync();
+            Assert.Equal(CodexProfileRevisionState.Pending, coordinator.Status.State);
+            Assert.Equal(initial, active.Revision);
+            Assert.Equal(0, publications);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.AcquireExecutionAsync());
+        }
+
+        using (var next = await coordinator.AcquireExecutionAsync())
+        {
+            Assert.Equal(candidate, next.Revision);
+            Assert.Equal(1, publications);
+        }
+
+        candidate = candidate with { CredentialRevision = "credential-2", RevisionId = "desired-3" };
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => coordinator.AcquireExecutionAsync());
+        Assert.Equal(CodexProfileRevisionState.BindingChanged, coordinator.Status.State);
+        Assert.Equal(1, publications);
+    }
+}

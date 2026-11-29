@@ -21,6 +21,8 @@ public sealed record CodexIsolatedConfig(
     string? CatalogPath = null,
     string? SharedSqliteHome = null)
 {
+    public string? SelectedReasoningEffort { get; init; }
+
     public static string Render(CodexIsolatedConfig options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -57,9 +59,9 @@ public sealed record CodexIsolatedConfig(
                 var scope = compactScope == CompactLimitScope.BodyAfterPrefix ? "body_after_prefix" : "total";
                 lines.Add($"model_auto_compact_token_limit_scope = {TomlString(scope)}");
             }
-            if (modelOverrides?.ReasoningEffort is { } selectedEffort && selectedEffort != CodexReasoningEffort.Default)
+            if ((options.SelectedReasoningEffort ?? modelOverrides?.ReasoningEffort.ToNativeName()) is { } selectedEffort)
             {
-                lines.Add($"model_reasoning_effort = {TomlString(selectedEffort.ToString().ToLowerInvariant())}");
+                lines.Add($"model_reasoning_effort = {TomlString(selectedEffort)}");
             }
             if (modelOverrides?.ReasoningSummary is { } selectedSummary && selectedSummary != CodexReasoningSummary.Default)
             {

@@ -82,7 +82,7 @@ try {
   </packageSources>
   <packageSourceMapping>
     <packageSource key="runtime-kit"><package pattern="Codex.RuntimeKit" /></packageSource>
-    <packageSource key="nuget.org"><package pattern="Esprima" /></packageSource>
+    <packageSource key="nuget.org"><package pattern="Esprima" /><package pattern="Tomlyn" /></packageSource>
   </packageSourceMapping>
 </configuration>
 "@ | Set-Content -LiteralPath $consumerConfig -Encoding utf8
@@ -106,7 +106,9 @@ try {
 "@ | Set-Content -LiteralPath $consumerProject -Encoding utf8
         @'
 using Codex.RuntimeKit.AppServer;
+using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Discovery;
+using Codex.RuntimeKit.Desktop.Extensions;
 using Codex.RuntimeKit.Desktop.Usage;
 
 var resolver = new CodexRuntimeResolver();
@@ -115,7 +117,12 @@ var clientOptions = new AppServerClientOptions { ExecutablePath = "codex", Codex
 var rendererPackage = CodexDesktopBalanceRendererExtension.CreatePackage();
 using var template = typeof(CodexDesktopNativeUsagePackage).Assembly.GetManifestResourceStream(
     "Codex.RuntimeKit.Desktop.Usage.CodexDesktopNativeUsage.js");
-if (rendererPackage is null || template is null || template.Length == 0)
+using var folder = typeof(CodexDesktopProfileFolderAttachment).Assembly.GetManifestResourceStream(
+    "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopProfileFolder.js");
+var profile = new CodexProfileFiles(System.IO.Path.GetFullPath("fixture-profiles"), System.Guid.NewGuid(), false);
+var effective = CodexProfileConfiguration.Compose(profile, "model = \"fixture-model\"", new CodexIsolatedConfig(null));
+if (rendererPackage is null || template is null || template.Length == 0 || folder is null || folder.Length == 0 ||
+    CodexProfileConfiguration.ReadModelSettings(effective).Model != "fixture-model")
     throw new System.InvalidOperationException("Packaged Desktop resources failed verification.");
 Console.WriteLine($"{validation.IsValid}:{clientOptions.ClientInfo.Name}");
 '@ | Set-Content -LiteralPath $consumerProgram -Encoding utf8

@@ -4,8 +4,8 @@
 
 - Target framework: `net10.0`
 - Package ID: `Codex.RuntimeKit`
-- Package version: `0.1.0-preview.3`
-- Dependencies: none in the library package
+- Package version: `0.1.0-preview.7`
+- Dependencies: Esprima 3.0.6 and Tomlyn 2.10.1
 
 The library owns runtime discovery, the app-server transport, and Desktop app control. The host keeps account selection, credential storage, routing policy, application settings, UI, and application process registries.
 
@@ -79,6 +79,18 @@ For the bundled usage surface, construct `CodexDesktopNativeUsagePackage` with a
 - `ConfigTomlStore` reads and changes the root credential-store setting. `CodexRoutingConfigStore` takes atomic file operations, state paths, and product-owned provider rules as inputs. It preserves unrelated TOML and the routing baseline during route changes.
 - `CodexIsolatedConfig` renders a new profile's config. `CodexRuntimeAuthFile` accepts caller-supplied bytes for an isolated runtime home. The caller selects profiles, controls directory permissions, and owns credential persistence.
 - `CodexProcessLauncher` validates profile arguments, sets child-only environment variables, and starts the selected CLI or Desktop executable. `CodexProcessLifecycle` checks persisted process identities and performs bounded stop. Desktop uses the verified exit supervisor on supported builds and a graceful window close otherwise.
+
+### Managed connections and native workspace
+
+`CodexProfileFiles` provisions an editable TOML under a stable connection ID. An API connection references its own published `models.json`. Official connections obtain their model view from native `model/list` under the bound authorization. `CodexModelCatalog` serializes external inventories using the selected native format and validates model, context and effort choices. The host supplies observed or user-configured capabilities. A profile's own settings compose over its host defaults, and the native runtime resolves trusted project and managed configuration layers. Explicit per-chat choices remain part of the native thread.
+
+`CodexProfileRevisionStore` checks canonical source and catalog contents before publishing immutable snapshots. Every snapshot includes the profile, credential reference and revision, route and runtime fingerprints. Keep snapshots while a runtime or execution refers to them. `CodexProfileRevisionCoordinator` exposes the desired and verified applied revision and checks source data again at admission. The caller owns the native terminal signals and holds its execution lease through the turn, any queued work and approvals. The version-qualified native refresh path requires exclusive admission and a cold boundary. A loaded thread keeps its existing context until native unload and resume. Treat uncertain readback as unverified and withhold new admission until recovery.
+
+`CodexManagedWorkspace.PrepareWorker` prepares runtime options for a caller-owned worker. All workers under the same authorized workspace use its canonical `CODEX_HOME`, `sqlite_home`, rollouts and SQLite sidecars. Acquire the workspace startup lease through native initialization and use a compatible runtime. Use the private worker directory for logs and temporary data. Materialize API authorization through the injected revision-scoped credential command. Keep OAuth authorization in the bound process. Shared policy, project trust and resource installation remain native. Disable account-specific memories when using the common workspace.
+
+`CodexThreadBindings` stores only thread ownership and optional native continuation lineage. Resolve the binding before exposing a native thread operation. Use its writer and turn leases together with Codex's writer locks. Store and read chat content through native APIs. Native filesystem visibility within a workspace does not enforce authorization between profiles.
+
+`CodexDesktopProfileFolderAttachment` adds an action in the verified Codex header on Windows build `26.1120.6357.0`. The host supplies the actual bound profile. The renderer signals the folder action, and the host validates and opens the canonical directory.
 
 ## Runtime discovery
 

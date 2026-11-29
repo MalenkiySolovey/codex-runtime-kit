@@ -271,11 +271,22 @@ public sealed class CodexDesktopManagedLauncher
     internal static void ConfigureProfileStart(ProcessStartInfo startInfo, string? profile, bool enableLoopbackDebugging)
     {
         startInfo.Environment.Remove("CODEX_ELECTRON_USER_DATA_PATH");
-        if (profile is null) return;
-
         startInfo.Environment.Remove("OPENAI_API_KEY");
         startInfo.Environment.Remove("CODEX_API_KEY");
+        startInfo.Environment.Remove("OPENAI_BASE_URL");
+        if (profile is null) return;
+
+        startInfo.Environment.Remove("CODEX_CLI_PATH");
+        startInfo.Environment.Remove("CODEX_APP_RUNTIME_CLI_PATH");
+        startInfo.Environment.Remove("CODEX_ELECTRON_RESOURCES_PATH");
+        startInfo.Environment.Remove("CODEX_APP_SERVER_WS_URL");
+        startInfo.Environment.Remove("CODEX_APP_SERVER_USE_LOCAL_DAEMON");
+        startInfo.Environment.Remove("CODEX_APP_SERVER_CHATGPT_BASE_URL");
+        startInfo.Environment.Remove("CODEX_APP_SERVER_OPENAI_BASE_URL");
+        startInfo.Environment.Remove("CODEX_APP_SERVER_LOGIN_ISSUER");
+        startInfo.Environment.Remove("CODEX_APP_SERVER_LOGIN_CLIENT_ID");
         // Pass the profile at Chromium startup, before Desktop initializes its user-data path.
+        startInfo.Environment["CODEX_ELECTRON_USER_DATA_PATH"] = profile;
         startInfo.ArgumentList.Add($"--user-data-dir={profile}");
         if (!enableLoopbackDebugging) return;
 
@@ -292,7 +303,7 @@ public sealed class CodexDesktopManagedLauncher
     {
         try
         {
-            var actualExecutablePath = process.MainModule?.FileName;
+            var actualExecutablePath = CodexProcessLifecycle.TryGetExecutablePath(process);
             return !string.IsNullOrWhiteSpace(actualExecutablePath) &&
                    string.Equals(
                        Path.GetFullPath(actualExecutablePath),

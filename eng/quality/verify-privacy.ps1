@@ -32,8 +32,10 @@ if ($projectReferences.Count -gt 0) {
 }
 $centralPackages = [xml](Get-Content -LiteralPath (Join-Path $repoRoot 'Directory.Packages.props') -Raw)
 $approvedParser = $centralPackages.SelectNodes("/Project/ItemGroup/PackageVersion[@Include='Esprima' and @Version='3.0.6']")
-if ($packageReferences.Count -ne 1 -or $packageReferences[0].Include -cne 'Esprima' -or $approvedParser.Count -ne 1) {
-    throw 'The standalone library permits only the pinned Esprima parser for the Desktop usage recipe.'
+$approvedToml = $centralPackages.SelectNodes("/Project/ItemGroup/PackageVersion[@Include='Tomlyn' and @Version='2.10.1']")
+if ($packageReferences.Count -ne 2 -or @($packageReferences | Where-Object { $_.Include -cin 'Esprima','Tomlyn' }).Count -ne 2 -or
+    $approvedParser.Count -ne 1 -or $approvedToml.Count -ne 1) {
+    throw 'RuntimeKit requires the pinned Esprima and Tomlyn parsers as its only direct dependencies.'
 }
 
 if (-not [string]::IsNullOrWhiteSpace($PackagePath)) {

@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <PackageId>Codex.RuntimeKit</PackageId>
-    <Version>0.1.0-preview.6</Version>
+    <Version>0.1.0-preview.7</Version>
     <Authors>MalenkiySolovey</Authors>
     <Description>Codex configuration, isolated runtime lifecycle, app-server transport, and verified Desktop usage rendering.</Description>
     <PackageProjectUrl>https://github.com/MalenkiySolovey/codex-runtime-kit</PackageProjectUrl>
@@ -18,9 +18,12 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Esprima" />
+    <PackageReference Include="Tomlyn" />
     <EmbeddedResource Include="Desktop\Usage\CodexDesktopNativeUsage.js"
                       LogicalName="Codex.RuntimeKit.Desktop.Usage.CodexDesktopNativeUsage.js" />
     <EmbeddedResource Include="Desktop\Usage\CodexDesktopBalanceRendererExtension.js"
                       LogicalName="Codex.RuntimeKit.Desktop.Usage.CodexDesktopBalanceRendererExtension.js" />
+    <EmbeddedResource Include="Desktop\Extensions\CodexDesktopProfileFolder.js"
+                      LogicalName="Codex.RuntimeKit.Desktop.Extensions.CodexDesktopProfileFolder.js" />
   </ItemGroup>
 </Project>

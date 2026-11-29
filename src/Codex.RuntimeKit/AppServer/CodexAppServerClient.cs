@@ -158,7 +158,11 @@ public sealed class CodexAppServerClient : ICodexAppServerClient
         {
             await RequestAsync(
                 "initialize",
-                new { clientInfo = new { name = _options.ClientInfo.Name, title = _options.ClientInfo.Title, version = _options.ClientInfo.Version } },
+                new
+                {
+                    clientInfo = new { name = _options.ClientInfo.Name, title = _options.ClientInfo.Title, version = _options.ClientInfo.Version },
+                    capabilities = _options.ExperimentalApi ? new { experimentalApi = true } : null,
+                },
                 _options.InitializationTimeout,
                 cancellationToken).ConfigureAwait(false);
             await NotifyAsync("initialized", new { }, cancellationToken).ConfigureAwait(false);
@@ -376,7 +380,7 @@ public sealed class CodexAppServerClient : ICodexAppServerClient
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
-            WorkingDirectory = _options.CodexHome,
+            WorkingDirectory = _options.WorkingDirectory ?? _options.CodexHome,
             StandardOutputEncoding = Utf8NoBom,
             StandardErrorEncoding = Utf8NoBom,
             StandardInputEncoding = Utf8NoBom,
@@ -392,6 +396,12 @@ public sealed class CodexAppServerClient : ICodexAppServerClient
             startInfo.ArgumentList.Add("stdio://");
         }
         startInfo.Environment["CODEX_HOME"] = _options.CodexHome;
+        if (_options.SqliteHome is { } sqliteHome) startInfo.Environment["CODEX_SQLITE_HOME"] = sqliteHome;
+        if (_options.TemporaryDirectory is { } temporaryDirectory)
+        {
+            startInfo.Environment["TEMP"] = temporaryDirectory;
+            startInfo.Environment["TMP"] = temporaryDirectory;
+        }
         startInfo.Environment.Remove("OPENAI_API_KEY");
         startInfo.Environment.Remove("CODEX_API_KEY");
         return startInfo;

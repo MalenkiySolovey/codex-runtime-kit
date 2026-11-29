@@ -24,6 +24,27 @@ public enum CodexReasoningEffort
     Medium = 4,
     High = 5,
     XHigh = 6,
+    Max = 7,
+    Ultra = 8,
+    Persistent = 9,
+}
+
+public static class CodexReasoningEfforts
+{
+    public static string? ToNativeName(this CodexReasoningEffort effort) => effort switch
+    {
+        CodexReasoningEffort.Default => null,
+        CodexReasoningEffort.None => "none",
+        CodexReasoningEffort.Minimal => "minimal",
+        CodexReasoningEffort.Low => "low",
+        CodexReasoningEffort.Medium => "medium",
+        CodexReasoningEffort.High => "high",
+        CodexReasoningEffort.XHigh => "xhigh",
+        CodexReasoningEffort.Max => "max",
+        CodexReasoningEffort.Ultra => "ultra",
+        CodexReasoningEffort.Persistent => "persistent",
+        _ => throw new ArgumentOutOfRangeException(nameof(effort)),
+    };
 }
 
 /// <summary>

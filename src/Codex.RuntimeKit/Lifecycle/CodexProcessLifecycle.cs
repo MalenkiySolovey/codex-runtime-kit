@@ -1,6 +1,9 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 using Codex.RuntimeKit.Desktop.Lifecycle;
+using Microsoft.Win32.SafeHandles;
 
 namespace Codex.RuntimeKit.Lifecycle;
 
@@ -125,9 +128,23 @@ public static class CodexProcessLifecycle
 
     public static string? TryGetExecutablePath(Process process)
     {
-        try { return process.MainModule?.FileName; }
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                var path = new StringBuilder(1024);
+                var size = path.Capacity;
+                if (QueryFullProcessImageName(process.SafeHandle, 0, path, ref size)) return path.ToString();
+            }
+
+            return process.MainModule?.FileName;
+        }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException) { return null; }
     }
+
+    [DllImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(SafeProcessHandle process, int flags, StringBuilder imageName, ref int size);
 
     internal static async Task<bool> RequestGracefulStopAsync(
         Process process, bool requestWindowClose, TimeSpan timeout, CancellationToken cancellationToken)
