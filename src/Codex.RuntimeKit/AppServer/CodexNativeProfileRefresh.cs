@@ -75,16 +75,43 @@ public sealed class CodexNativeProfileRefresh(
     internal static async Task<bool> VerifyWorkerAsync(ICodexAppServerRequests worker, CodexProfileRevisionStore store,
         CodexProfileRevision revision, string workingDirectory, CancellationToken cancellationToken)
     {
-        var expected = CodexProfileConfiguration.ReadRevisionSettings(store.ReadEffectiveConfiguration(revision));
+        var snapshot = store.ReadEffectiveConfiguration(revision);
+        var expected = CodexProfileConfiguration.ReadRevisionSettings(snapshot);
         var readback = await worker.RequestAsync("config/read", new { cwd = workingDirectory, includeLayers = true },
             cancellationToken: cancellationToken).ConfigureAwait(false);
         var provider = EffectiveProvider(readback);
-        return provider == CodexProfileConfiguration.ReadProvider(store.ReadEffectiveConfiguration(revision)) &&
-            readback.GetProperty("config").TryGetProperty("mcp_oauth_credentials_store", out var mcpStore) &&
-            mcpStore.ValueEquals("file") &&
+        var config = readback.GetProperty("config");
+        return provider == CodexProfileConfiguration.ReadProvider(snapshot) &&
+            config.TryGetProperty("mcp_oauth_credentials_store", out var mcpStore) && mcpStore.ValueEquals("file") &&
+            (revision.CatalogPath is null || MatchesApiRoute(snapshot, config, provider)) &&
             Matches(readback, expected, expected.Keys) &&
             await VerifyModelViewAsync(worker, revision, expected, provider, cancellationToken).ConfigureAwait(false);
     }
+
+    internal static bool MatchesApiRoute(string snapshot, JsonElement config, string provider)
+    {
+        var expected = CodexProfileConfiguration.ReadProviderDefinition(snapshot, provider);
+        var observed = ReadField(ReadField(config, "model_providers"), provider);
+        var broker = ReadField(expected, "auth");
+        var nativeBroker = ReadField(observed, "auth");
+        if (broker.ValueKind != JsonValueKind.Object || nativeBroker.ValueKind != JsonValueKind.Object ||
+            ReadField(observed, "requires_openai_auth").ValueKind is not (JsonValueKind.False or JsonValueKind.Null or JsonValueKind.Undefined))
+        {
+            return false;
+        }
+
+        foreach (var key in new[] { "base_url", "wire_api", "model_catalog_url", "env_key", "experimental_bearer_token",
+                     "gateway_oauth", "aws", "credential_file", "project_id", "location", "http_headers", "env_http_headers", "query_params" })
+        {
+            if (!ConfigEquals(ReadField(expected, key), ReadField(observed, key))) return false;
+        }
+
+        return new[] { "command", "args", "timeout_ms" }.All(key =>
+            ConfigEquals(ReadField(broker, key), ReadField(nativeBroker, key)));
+    }
+
+    private static JsonElement ReadField(JsonElement item, string key) =>
+        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(key, out var value) ? value : default;
 
     private static async Task<bool> VerifyModelViewAsync(ICodexAppServerRequests worker, CodexProfileRevision desired,
         IReadOnlyDictionary<string, JsonElement> next, string provider, CancellationToken cancellationToken)

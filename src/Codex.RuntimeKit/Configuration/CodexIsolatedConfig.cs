@@ -22,6 +22,7 @@ public sealed record CodexIsolatedConfig(
     string? SharedSqliteHome = null)
 {
     public string? SelectedReasoningEffort { get; init; }
+    public Version? DesktopVersion { get; init; }
 
     public static string Render(CodexIsolatedConfig options)
     {

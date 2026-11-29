@@ -39,8 +39,11 @@ public sealed class CodexProfileRevisionStore(string runtimeRevisionsRoot, strin
         var sourceBytes = ReadStable(profile.ConfigurationPath, 1024 * 1024);
         var sourceHash = Hash(sourceBytes);
         var config = CodexProfileConfiguration.Compose(profile, new UTF8Encoding(false, true).GetString(sourceBytes), trustedLaunch);
+        var catalogRevision = ResolveCatalog(profile, trustedLaunch.CatalogPath, CodexProfileConfiguration.ReadModelSettings(config));
+        if (catalogRevision is { } catalog && trustedLaunch.DesktopVersion is { } version)
+            config = CodexProfileConfiguration.ApplyDesktopPickerDefaults(config, catalog.Bytes, version);
         var effectiveHash = Hash(Encoding.UTF8.GetBytes(config));
-        var catalogHash = ResolveCatalogHash(profile, trustedLaunch.CatalogPath, CodexProfileConfiguration.ReadModelSettings(config));
+        var catalogHash = catalogRevision?.Hash;
         var revisionId = Hash(Encoding.UTF8.GetBytes(string.Join('\n',
             profile.ProfileId.ToString("D"), credentialReference.ToString("D"), credentialRevision,
             routeRevision, runtimeIdentity, sourceHash, effectiveHash, catalogHash)));
@@ -90,7 +93,7 @@ public sealed class CodexProfileRevisionStore(string runtimeRevisionsRoot, strin
         return new UTF8Encoding(false, true).GetString(bytes);
     }
 
-    private string? ResolveCatalogHash(CodexProfileFiles profile, string? path, CodexProfileModelSettings selectedModel)
+    private (string Hash, byte[] Bytes)? ResolveCatalog(CodexProfileFiles profile, string? path, CodexProfileModelSettings selectedModel)
     {
         if (path is null || profile.CatalogPath is null) return null;
         var canonicalBytes = ReadStable(profile.CatalogPath, 16 * 1024 * 1024);
@@ -101,7 +104,7 @@ public sealed class CodexProfileRevisionStore(string runtimeRevisionsRoot, strin
         }
 
         CodexModelCatalog.ValidateSelection(canonicalBytes, selectedModel);
-        return expectedHash;
+        return (expectedHash, canonicalBytes);
     }
 
     private string ReadCatalogHash(Guid profileId, string path)

@@ -94,6 +94,7 @@ public static class CodexProfileConfiguration
 {
     private const string CatalogKey = "model_catalog_json";
     private const int MaximumConfigBytes = 1024 * 1024;
+    private static readonly Version PickerVersion = new(26, 1120, 6357, 0);
     private static readonly HashSet<string> EditableKeys = new(StringComparer.Ordinal)
     {
         "model", "model_reasoning_effort", "model_reasoning_summary", "model_context_window",
@@ -155,6 +156,30 @@ public static class CodexProfileConfiguration
         return TomlSerializer.Serialize(effective);
     }
 
+    internal static string ApplyDesktopPickerDefaults(string configuration, ReadOnlyMemory<byte> catalog, Version? version)
+    {
+        if (version != PickerVersion) return configuration;
+        var published = CodexModelCatalog.ReadVisiblePickerEfforts(catalog);
+        if (published.Length == 0) return configuration;
+
+        var table = Parse(configuration);
+        var desktop = table.TryGetValue("desktop", out var settings) ? (TomlTable)settings : new TomlTable();
+        const string effortsKey = "enabled-reasoning-efforts";
+        const string ultraKey = "show-ultra-in-model-picker-slider";
+        if (!desktop.TryGetValue(effortsKey, out var efforts))
+        {
+            var defaults = new TomlArray();
+            foreach (var item in published) defaults.Add(item);
+            desktop[effortsKey] = defaults;
+            efforts = defaults;
+        }
+
+        if (published.Contains("ultra", StringComparer.Ordinal) && ((TomlArray)efforts).Contains("ultra"))
+            desktop.TryAdd(ultraKey, true);
+        table["desktop"] = desktop;
+        return TomlSerializer.Serialize(table);
+    }
+
     public static CodexProfileModelSettings ReadModelSettings(string source)
     {
         var table = Parse(source);
@@ -173,6 +198,10 @@ public static class CodexProfileConfiguration
 
     internal static string ReadProvider(string source) =>
         Parse(source).TryGetValue("model_provider", out var provider) && provider is string id ? id : "openai";
+
+    internal static System.Text.Json.JsonElement ReadProviderDefinition(string source, string provider) =>
+        Parse(source).TryGetValue("model_providers", out var table) && table is TomlTable providers &&
+        providers.TryGetValue(provider, out var definition) ? System.Text.Json.JsonSerializer.SerializeToElement(definition) : default;
 
     public static void ValidateLaunchArguments(IEnumerable<string> arguments)
     {

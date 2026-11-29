@@ -145,6 +145,8 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
                 return old.DesktopReady.Task.IsCompletedSuccessfully
                     ? CodexProfileRevisionState.Current
                     : CodexProfileRevisionState.Pending;
+            // This Desktop build recreates its primary window after a bound ChatGPT backend disconnects.
+            if (_bindAuthorization is not null) return CodexProfileRevisionState.RequiresNewDesktopSession;
             using var freeze = await old.Admission.TryAcquireReplacementAsync(
                 async token =>
                 {
@@ -256,7 +258,9 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         try
         {
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, _stopping.Token);
-            handshake.CancelAfter(TimeSpan.FromSeconds(8));
+            // A reconnect from the owned Desktop can arrive while the successor is binding its account.
+            // Let it wait for the verified worker before responding to the upgrade.
+            handshake.CancelAfter(TimeSpan.FromSeconds(45));
             await _lifecycle.WaitAsync(handshake.Token).ConfigureAwait(false);
             try
             {

@@ -31,6 +31,17 @@ public sealed class CodexNativeChatGptAccountTests
         Assert.Equal(new[] { "config/read" }, worker.Methods);
     }
 
+    [Theory]
+    [InlineData("chatgpt_base_url", "https://example.test/backend-api/")]
+    [InlineData("openai_base_url", "https://api.openai.com.example.test/v1")]
+    public async Task AReplacementEndpointNeverReceivesTheStoredAuthorization(string key, string endpoint)
+    {
+        var worker = new NativeAccountRequests("example-workspace", endpointKey: key, endpoint: endpoint);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            CodexNativeChatGptAccount.BindAsync(worker, Authorization("example-workspace"), "example-workspace"));
+        Assert.Equal(new[] { "config/read" }, worker.Methods);
+    }
+
     [Fact]
     public async Task ADifferentNativeWorkspaceIsRejected()
     {
@@ -42,7 +53,8 @@ public sealed class CodexNativeChatGptAccountTests
     private static byte[] Authorization(string workspace) =>
         JsonSerializer.SerializeToUtf8Bytes(new { tokens = new { account_id = workspace, access_token = "synthetic" } });
 
-    private sealed class NativeAccountRequests(string workspace, string credentialStore = "ephemeral") : ICodexAppServerRequests
+    private sealed class NativeAccountRequests(string workspace, string credentialStore = "ephemeral",
+        string? endpointKey = null, string? endpoint = null) : ICodexAppServerRequests
     {
         public List<string> Methods { get; } = [];
 
@@ -52,10 +64,9 @@ public sealed class CodexNativeChatGptAccountTests
             Methods.Add(method);
             if (method == "config/read")
             {
-                return Task.FromResult(JsonSerializer.SerializeToElement(new
-                {
-                    config = new { cli_auth_credentials_store = credentialStore },
-                }));
+                var config = new Dictionary<string, string?> { ["cli_auth_credentials_store"] = credentialStore };
+                if (endpointKey is not null) config[endpointKey] = endpoint;
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { config }));
             }
 
             if (method == "account/login/start")

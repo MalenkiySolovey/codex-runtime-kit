@@ -1,3 +1,5 @@
+using System.Text.Json;
+using Codex.RuntimeKit.AppServer;
 using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Lifecycle;
 using Codex.RuntimeKit.Tests.TestSupport;
@@ -55,6 +57,102 @@ public sealed class CodexProfileConfigurationTests
         Assert.DoesNotContain("web_search_tool_type", entry.Keys);
         Assert.DoesNotContain("ultra", CodexModelCatalog.GetSupportedEfforts(model with { Ultra = null }, format));
         Assert.Throws<InvalidDataException>(() => CodexModelCatalog.BuildEntry(model, CodexModelCatalogFormat.ModelInfo));
+    }
+
+    [Fact]
+    public void SupportedDesktopDerivesPickerDefaultsFromTheValidatedApiCatalog()
+    {
+        using var directory = new TemporaryDirectory();
+        var profile = new CodexProfileFiles(System.IO.Path.Combine(directory.Path, "profiles"), Guid.NewGuid(), true);
+        profile.EnsureConfiguration();
+        var catalogRoot = System.IO.Path.Combine(directory.Path, "catalogs");
+        var publishedFolder = Directory.CreateDirectory(System.IO.Path.Combine(catalogRoot, profile.ProfileId.ToString("D"), "published"));
+        var publishedPath = System.IO.Path.Combine(publishedFolder.FullName, "models.json");
+        var format = CodexModelCatalogFormat.OpenReasoningModelInfo;
+        var available = new CodexCatalogModel("example", "Ready", ["medium", "max", "ultra", "future-mode"], "max",
+            Ultra: new("v2", "max"));
+        var hidden = new CodexCatalogModel("hidden", "Hidden", ["high"], Enabled: false);
+        var content = CodexModelCatalog.Serialize([CodexModelCatalog.BuildEntry(available, format), CodexModelCatalog.BuildEntry(hidden, format)], format);
+        File.WriteAllText(profile.CatalogPath!, content);
+        File.WriteAllText(publishedPath, content);
+        var store = new CodexProfileRevisionStore(System.IO.Path.Combine(directory.Path, "runtime"), catalogRoot, new TestConfigFileSystem());
+        var route = new CodexIsolatedProviderRoute("fixture", "Fixture", "https://example.test/v1", "responses", string.Empty)
+        {
+            CredentialCommand = new CodexCredentialCommand(System.IO.Path.Combine(directory.Path, "broker"), ["--fixture"]),
+        };
+        var startup = new CodexIsolatedConfig("example", route, CatalogPath: publishedPath) { DesktopVersion = new(26, 1120, 6357, 0) };
+        var credential = Guid.NewGuid();
+        CodexProfileRevision Prepare(CodexIsolatedConfig options) => store.Prepare(profile, options, credential,
+            CodexProfileRevisionStore.Hash("auth"u8), CodexProfileRevisionStore.Hash("route"u8), CodexProfileRevisionStore.Hash("runtime"u8));
+
+        var source = File.ReadAllText(profile.ConfigurationPath);
+        var revision = Prepare(startup);
+        var effective = CodexProfileConfiguration.ReadRevisionSettings(store.ReadEffectiveConfiguration(revision));
+        var desktop = effective["desktop"];
+        Assert.Equal(["max", "medium", "ultra"], desktop.GetProperty("enabled-reasoning-efforts").EnumerateArray().Select(effort => effort.GetString()));
+        Assert.True(desktop.GetProperty("show-ultra-in-model-picker-slider").GetBoolean());
+        Assert.Equal(source, File.ReadAllText(profile.ConfigurationPath));
+
+        var unknownBuild = Prepare(startup with { DesktopVersion = new(27, 0) });
+        Assert.DoesNotContain("desktop", CodexProfileConfiguration.ReadRevisionSettings(store.ReadEffectiveConfiguration(unknownBuild)).Keys);
+
+        File.AppendAllText(profile.ConfigurationPath, "\n[desktop]\nenabled-reasoning-efforts = ['medium']\n");
+        var overridden = Prepare(startup);
+        var overriddenDesktop = CodexProfileConfiguration.ReadRevisionSettings(store.ReadEffectiveConfiguration(overridden))["desktop"];
+        Assert.Equal("medium", Assert.Single(overriddenDesktop.GetProperty("enabled-reasoning-efforts").EnumerateArray()).GetString());
+        Assert.False(overriddenDesktop.TryGetProperty("show-ultra-in-model-picker-slider", out _));
+    }
+
+    [Theory]
+    [InlineData("https://example.test/v1", "--expected-revision", true)]
+    [InlineData("https://other.test/v1", "--expected-revision", false)]
+    [InlineData("https://example.test/v1", "--other-revision", false)]
+    public void NativeApiReadbackConfirmsTheBoundEndpointAndBrokerArguments(string endpoint, string argument, bool matches)
+    {
+        const string snapshot = """
+            [model_providers.fixture]
+            base_url = "https://example.test/v1"
+            wire_api = "responses"
+            [model_providers.fixture.auth]
+            command = "fixture-broker"
+            args = ["--expected-revision"]
+            timeout_ms = 5000
+            """;
+        var config = JsonSerializer.SerializeToElement(new
+        {
+            model_providers = new
+            {
+                fixture = new
+                {
+                    base_url = endpoint,
+                    wire_api = "responses",
+                    requires_openai_auth = false,
+                    auth = new { command = "fixture-broker", args = new[] { argument }, timeout_ms = 5000, cwd = "fixture" },
+                },
+            },
+        });
+
+        Assert.Equal(matches, CodexNativeProfileRefresh.MatchesApiRoute(snapshot, config, "fixture"));
+    }
+
+    [Fact]
+    public async Task DesktopSessionRequirementDefersExecutionAndAllowsRevertingToTheVerifiedRevision()
+    {
+        var profile = Guid.NewGuid();
+        var initial = new CodexProfileRevision(profile, profile, "auth", "route", "runtime", "source", "config", null, null, "config.toml", "verified");
+        var desired = initial with { RevisionId = "edited" };
+        var coordinator = new CodexProfileRevisionCoordinator(initial, () => desired,
+            (_, _, _) => Task.FromResult(CodexProfileRevisionState.RequiresNewDesktopSession));
+
+        await coordinator.ObserveAsync();
+        Assert.Equal(CodexProfileRevisionState.RequiresNewDesktopSession, coordinator.Status.State);
+        Assert.Equal(initial, coordinator.Status.Applied);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.AcquireExecutionAsync());
+
+        desired = initial;
+        using var execution = await coordinator.AcquireExecutionAsync();
+        Assert.Equal(CodexProfileRevisionState.Current, coordinator.Status.State);
+        Assert.Equal(initial, execution.Revision);
     }
 
     [Fact]

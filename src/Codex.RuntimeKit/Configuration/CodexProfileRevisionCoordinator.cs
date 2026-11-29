@@ -7,6 +7,7 @@ public enum CodexProfileRevisionState
     InvalidSource,
     BindingChanged,
     RuntimeUnverified,
+    RequiresNewDesktopSession,
 }
 
 public sealed record CodexProfileRevisionStatus(
@@ -75,7 +76,8 @@ public sealed class CodexProfileRevisionCoordinator
                 throw new UnauthorizedAccessException("The bound Codex credential or connection has changed.");
             }
 
-            if (status.State is CodexProfileRevisionState.Pending or CodexProfileRevisionState.RuntimeUnverified)
+            if (status.State is CodexProfileRevisionState.Pending or CodexProfileRevisionState.RuntimeUnverified or
+                CodexProfileRevisionState.RequiresNewDesktopSession)
             {
                 throw new InvalidOperationException("The desired Codex revision has not been verified by the owned runtime.");
             }

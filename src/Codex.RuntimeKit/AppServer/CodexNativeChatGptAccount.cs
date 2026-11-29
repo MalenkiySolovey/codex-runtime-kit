@@ -7,6 +7,8 @@ public static class CodexNativeChatGptAccount
 {
     internal const string RefreshMethod = "account/chatgptAuthTokens/refresh";
     internal const string RejectedMessage = "The bound ChatGPT authorization needs to be renewed before starting another execution.";
+    private const string ChatGptBackend = "https://chatgpt.com/backend-api";
+    private const string GovernmentChatGptBackend = "https://gov.chatgpt.com/backend-api";
 
     /// <summary>
     /// The host verifies the vault identity and credential revision before calling this method.
@@ -35,7 +37,7 @@ public static class CodexNativeChatGptAccount
             throw new InvalidDataException("The stored Codex authorization is incomplete.");
         }
 
-        var effective = await worker.RequestAsync("config/read", new { includeLayers = true },
+        var effective = await worker.RequestAsync("config/read", new { includeLayers = false },
             cancellationToken: cancellationToken).ConfigureAwait(false);
         var config = effective.GetProperty("config");
         if (!config.TryGetProperty("cli_auth_credentials_store", out var store) || !store.ValueEquals("ephemeral") ||
@@ -43,6 +45,13 @@ public static class CodexNativeChatGptAccount
             config.TryGetProperty("model_catalog_json", out var catalog) && catalog.ValueKind != JsonValueKind.Null)
         {
             throw new UnauthorizedAccessException("The owned worker must confirm ephemeral native ChatGPT authorization.");
+        }
+
+        if (!IsOfficialEndpoint(config, "chatgpt_base_url", ChatGptBackend, GovernmentChatGptBackend) ||
+            !IsOfficialEndpoint(config, "openai_base_url", "https://api.openai.com/v1", ChatGptBackend + "/codex", GovernmentChatGptBackend + "/codex") ||
+            config.TryGetProperty("model_providers", out var providers) && providers.ValueKind == JsonValueKind.Object && providers.TryGetProperty("openai", out _))
+        {
+            throw new UnauthorizedAccessException("The owned worker has a non-native ChatGPT authorization endpoint.");
         }
 
         var login = await worker.RequestAsync("account/login/start", new
@@ -64,6 +73,10 @@ public static class CodexNativeChatGptAccount
             throw new UnauthorizedAccessException("The native App Server did not confirm the bound ChatGPT workspace.");
         }
     }
+
+    private static bool IsOfficialEndpoint(JsonElement config, string key, params string[] endpoints) =>
+        !config.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null ||
+        value.ValueKind == JsonValueKind.String && endpoints.Any(endpoint => value.ValueEquals(endpoint) || value.ValueEquals(endpoint + "/"));
 
     internal static byte[] RejectRefresh(JsonElement id) =>
         JsonSerializer.SerializeToUtf8Bytes(new { id, error = new { code = -32600, message = RejectedMessage } });

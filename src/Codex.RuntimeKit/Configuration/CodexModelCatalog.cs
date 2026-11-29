@@ -80,8 +80,7 @@ public static class CodexModelCatalog
 
             var selected = matches[0];
             if (settings.ReasoningEffort is { } requested && !selected.GetProperty("supported_reasoning_levels")
-                    .EnumerateArray().Any(preset => (preset.ValueKind == JsonValueKind.String
-                        ? preset : preset.GetProperty("effort")).ValueEquals(requested)))
+                    .EnumerateArray().Any(preset => ReadEffort(preset).ValueEquals(requested)))
             {
                 throw new InvalidDataException("The selected API model does not support the requested reasoning effort.");
             }
@@ -101,6 +100,36 @@ public static class CodexModelCatalog
     private static bool IsVisible(JsonElement model) =>
         model.TryGetProperty("visibility", out var visibility) &&
         (visibility.ValueEquals("visible") || visibility.ValueEquals("list"));
+
+    internal static string[] ReadVisiblePickerEfforts(ReadOnlyMemory<byte> catalog)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(catalog);
+            var root = document.RootElement;
+            var models = root.ValueKind == JsonValueKind.Array ? root : root.GetProperty("models");
+            var efforts = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var model in models.EnumerateArray())
+            {
+                if (!IsVisible(model) || !model.TryGetProperty("supported_reasoning_levels", out var levels)) continue;
+                var supported = levels.EnumerateArray().Select(level => ReadEffort(level).GetString())
+                    .OfType<string>().ToHashSet(StringComparer.Ordinal);
+                var version = model.TryGetProperty("multi_agent_version", out var versionField) ? versionField.GetString() : null;
+                var wire = model.TryGetProperty("multi_agent_reasoning_effort", out var wireField) ? wireField.GetString() : null;
+                if (!SupportsUltra(version, wire, supported)) supported.Remove("ultra");
+                efforts.UnionWith(supported.Where(effort => effort is "max" or "ultra" or "persistent" || StandardEfforts.Contains(effort)));
+            }
+
+            return efforts.Order(StringComparer.Ordinal).ToArray();
+        }
+        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            throw new InvalidDataException("The API catalog contains invalid reasoning metadata.");
+        }
+    }
+
+    private static JsonElement ReadEffort(JsonElement preset) =>
+        preset.ValueKind == JsonValueKind.String ? preset : preset.GetProperty("effort");
 
     public static Dictionary<string, object?> BuildEntry(CodexCatalogModel model, CodexModelCatalogFormat format)
     {
@@ -172,14 +201,16 @@ public static class CodexModelCatalog
         ArgumentNullException.ThrowIfNull(model);
         var open = format == CodexModelCatalogFormat.OpenReasoningModelInfo;
         var ultra = model.Ultra;
-        var supportsUltra = open && ultra is { MultiAgentVersion: "v1" or "v2" } &&
-            ultra.WireEffort is not ("ultra" or "persistent") &&
-            model.ReasoningEfforts.Contains(ultra.WireEffort, StringComparer.Ordinal);
+        var supportsUltra = open && SupportsUltra(ultra?.MultiAgentVersion, ultra?.WireEffort, model.ReasoningEfforts);
         return model.ReasoningEfforts.Where(effort => IsValidToken(effort) &&
             (open || StandardEfforts.Contains(effort)) && (effort != "ultra" || supportsUltra))
             .Distinct(StringComparer.Ordinal)
             .ToArray();
     }
+
+    private static bool SupportsUltra(string? version, string? effort, IEnumerable<string> supported) =>
+        version is "v1" or "v2" && effort is not null && effort is not ("ultra" or "persistent") &&
+        IsValidToken(effort) && supported.Contains(effort, StringComparer.Ordinal);
 
     private static bool IsValidToken(string? value) =>
         value is { Length: > 0 and <= 48 } && char.IsAsciiLetter(value[0]) &&
