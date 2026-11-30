@@ -176,9 +176,30 @@ public sealed class CodexDesktopRendererAndExtensionTests
         Assert.Contains("__CODEX_RUNTIME_KIT_EXTENSIONS__", channel.EvaluatedExpressions[0], StringComparison.Ordinal);
         Assert.Contains("\"remaining\":6.01", channel.EvaluatedExpressions[2], StringComparison.Ordinal);
         Assert.Contains("app://-/index.html", channel.AddedScripts[0], StringComparison.Ordinal);
+        Assert.Contains("/codex/i", channel.AddedScripts[0], StringComparison.Ordinal);
         Assert.Contains("JSON.parse", channel.AddedScripts[2], StringComparison.Ordinal);
         Assert.Contains("remaining", channel.AddedScripts[2], StringComparison.Ordinal);
         Assert.Contains("initialPayload !== null", channel.AddedScripts[2], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProfileFolder_ReloadVerifiesTheNativeToolbarAndBridge()
+    {
+        const string id = "ccc.profile-folder";
+        const string script = "(() => () => {})()";
+        var hash = CodexDesktopExtensionHost.ComputeSha256(script);
+        var host = new CodexDesktopExtensionHost(new Dictionary<string, string> { [id] = hash });
+        var channel = new FakeExtensionChannel();
+        var package = Package(id, new Version(1, 0, 0), script, hash) with { RequiresProfileFolderToolbar = true };
+
+        var installed = await host.InstallOrUpdateAsync(package, DesktopVersion, channel);
+
+        Assert.Equal(CodexDesktopExtensionResultState.Installed, installed.State);
+        var onReload = Assert.Single(channel.AddedScripts);
+        Assert.Contains("app://-/index.html", onReload, StringComparison.Ordinal);
+        Assert.Contains("[data-app-shell-header-toolbar]", onReload, StringComparison.Ordinal);
+        Assert.Contains("window.electronBridge", onReload, StringComparison.Ordinal);
+        Assert.DoesNotContain("/codex/i", onReload, StringComparison.Ordinal);
     }
 
     [Fact]

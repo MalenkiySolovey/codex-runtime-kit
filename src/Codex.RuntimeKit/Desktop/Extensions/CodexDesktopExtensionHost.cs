@@ -24,6 +24,8 @@ public sealed record CodexDesktopExtensionPackage(
 {
     /// <summary>Set to false when the host must confirm live state again after a document reload.</summary>
     public bool RestorePayloadOnReload { get; init; } = true;
+
+    internal bool RequiresProfileFolderToolbar { get; init; }
 }
 
 public enum CodexDesktopExtensionResultState
@@ -331,6 +333,12 @@ public sealed class CodexDesktopExtensionHost
         var initialPayload = initialPayloadJson is null
             ? "null"
             : $"JSON.parse({JsonSerializer.Serialize(initialPayloadJson)})";
+        var rendererSignal = package.RequiresProfileFolderToolbar
+            ? CodexDesktopDebugTransport.NativeProfileToolbarExpression
+            : """
+                [...document.querySelectorAll('button,[role=tab],[role=combobox]')].slice(0, 256).some(e =>
+                  /codex/i.test([e.getAttribute('aria-label'),e.getAttribute('title'),e.getAttribute('data-testid')].filter(Boolean).join(' ')))
+                """;
         return $$"""
             (() => {
               const id = {{JsonSerializer.Serialize(package.Id)}};
@@ -339,11 +347,11 @@ public sealed class CodexDesktopExtensionHost
               let attempts = 0;
               const run = () => {
                 if (location.href !== 'app://-/index.html' || window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__?.[id]) return;
-                const controls = [...document.querySelectorAll('button,[role=tab],[role=combobox]')].slice(0, 256);
-                const codex = controls.some(e => /codex/i.test([e.getAttribute('aria-label'),e.getAttribute('title'),e.getAttribute('data-testid')].filter(Boolean).join(' ')));
-                const ready = !!document.querySelector('main') && !!document.querySelector('[data-testid*=composer],[contenteditable=true],textarea') && codex;
+                const ready = !!document.querySelector('main') &&
+                  !!document.querySelector('[data-testid*=composer],[contenteditable=true],textarea') && ({{rendererSignal}});
                 if (!ready) {
-                  if (attempts++ < 100) setTimeout(run, 100);
+                  if (attempts++ < {{(package.RequiresProfileFolderToolbar ? 120 : 100)}})
+                    setTimeout(run, {{(package.RequiresProfileFolderToolbar ? 500 : 100)}});
                   return;
                 }
                 const g = window.__CODEX_RUNTIME_KIT_EXTENSIONS__ ||= Object.create(null);

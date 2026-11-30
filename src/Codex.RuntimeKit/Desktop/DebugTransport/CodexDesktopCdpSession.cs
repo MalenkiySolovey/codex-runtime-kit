@@ -11,6 +11,13 @@ namespace Codex.RuntimeKit.Desktop.DebugTransport;
 public sealed class CodexDesktopDebugTransport
 {
     private const int MaximumTargetResponseBytes = 256 * 1024;
+    internal const string NativeProfileToolbarExpression = """
+        typeof window.electronBridge?.sendMessageFromView === 'function' &&
+        [...document.querySelectorAll('[data-app-shell-header-toolbar]')].filter(e => {
+          const rect = e.getBoundingClientRect(), style = getComputedStyle(e);
+          return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+        }).length === 1
+        """;
 
     public async Task<IReadOnlyList<CodexDesktopRendererTarget>> GetTargetsAsync(
         CodexDesktopDebugEndpoint endpoint,
@@ -195,14 +202,12 @@ public sealed class CodexDesktopDebugTransport
 
     private sealed class CodexDesktopRendererProbe
     {
-        public const string Expression = """
+        public const string Expression = $$"""
             (() => {
               const visible = e => { const r=e.getBoundingClientRect(),s=getComputedStyle(e); return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'; };
               const controls=[...document.querySelectorAll('button,[role=tab],[role=combobox]')].filter(visible);
               const codex=controls.some(e=>/codex/i.test([e.getAttribute('aria-label'),e.getAttribute('title'),e.getAttribute('data-testid')].filter(Boolean).join(' ')));
-              const profileToolbar = location.href === 'app://-/index.html' &&
-                typeof window.electronBridge?.sendMessageFromView === 'function' &&
-                [...document.querySelectorAll('[data-app-shell-header-toolbar]')].filter(visible).length === 1;
+              const profileToolbar = location.href === 'app://-/index.html' && ({{NativeProfileToolbarExpression}});
               return { isOfficialAppScheme: location.protocol==='app:', hasMainContent: !!document.querySelector('main'), hasComposer: !!document.querySelector('[data-testid*=composer],[contenteditable=true],textarea'), hasCodexModeLabel: codex, hasProfileFolderToolbar: profileToolbar };
             })()
             """;

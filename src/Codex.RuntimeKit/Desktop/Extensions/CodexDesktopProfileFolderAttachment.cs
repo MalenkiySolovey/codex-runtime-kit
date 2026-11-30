@@ -50,7 +50,10 @@ public sealed class CodexDesktopProfileFolderAttachment
         using var reader = new StreamReader(resource);
         var source = (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).ReplaceLineEndings("\n");
         var host = new CodexDesktopExtensionHost(new Dictionary<string, string> { [ExtensionId] = ScriptHash });
-        var package = new CodexDesktopExtensionPackage(ExtensionId, new(1, 0), VerifiedVersion, VerifiedVersion, ScriptHash, source);
+        var package = new CodexDesktopExtensionPackage(ExtensionId, new(1, 0), VerifiedVersion, VerifiedVersion, ScriptHash, source)
+        {
+            RequiresProfileFolderToolbar = true,
+        };
         var installed = await host.InstallOrUpdateAsync(package, desktopVersion, session, cancellationToken).ConfigureAwait(false);
         if (!installed.Succeeded) return installed;
 
