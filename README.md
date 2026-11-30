@@ -4,7 +4,7 @@
 
 - Target framework: `net10.0`
 - Package ID: `Codex.RuntimeKit`
-- Package version: `0.1.0-preview.10`
+- Package version: `0.1.0-preview.15`
 - Dependencies: Esprima 3.0.6 and Tomlyn 2.10.1
 
 The library owns runtime discovery, the app-server transport, and Desktop app control. The host keeps account selection, credential storage, routing policy, application settings, UI, and application process registries.
@@ -88,13 +88,15 @@ For the bundled usage surface, construct `CodexDesktopNativeUsagePackage` with a
 
 Set `CodexIsolatedConfig.DesktopVersion` to the installed version when preparing a Desktop profile. On the verified build, an API profile gets picker defaults from the visible models in its exact validated catalog. Explicit picker options in the profile TOML take precedence. Ultra is enabled for compatible catalog entries and remains subject to native feature availability.
 
+The managed adapter preserves Desktop's thread-level model and reasoning choices after checking the bound catalog. The workspace controls plugin and MCP settings. Desktop's tool configuration hints are discarded before the adapter forwards the thread request.
+
 `CodexManagedWorkspace.PrepareWorker` prepares runtime options for a caller-owned worker. All workers under the same authorized workspace use its canonical `CODEX_HOME`, `sqlite_home`, rollouts and SQLite sidecars. Acquire the workspace startup lease through native initialization and use a compatible runtime. Use the private worker directory for logs and temporary data. Materialize API authorization through the injected revision-scoped credential command. Keep OAuth authorization in the bound process. Shared policy, project trust and resource installation remain native. Disable account-specific memories when using the common workspace.
 
 `CodexThreadBindings` stores the thread owner, credential reference and revision, route revision, original profile revision ID, and optional native continuation lineage. Resolve the full binding before exposing a managed thread operation. Owner-only records support history coordination and require verified authorization for execution. The turn lease records the exact applied configuration and catalog for that execution. Use these leases together with Codex's writer locks and access conversation content through native APIs.
 
 `CodexManagedDesktopBackend` supplies a single bound worker to a managed Desktop on the supported Windows Store build. Start it against an authorized `CodexManagedWorkspace`, provide it to `CodexProcessLaunchOptions.ManagedBackend`, and bind the owned Desktop process returned by the launch. The transport checks the Desktop process or its direct Electron child, and the native worker authenticates its own loopback socket. Connect the revision coordinator to `ApplyAsync` and use `NativeIdleBoundary` to request a fresh read after pending work settles.
 
-The adapter holds admission while it checks native thread ownership, active turns, queues and pending responses. A compatible replacement opens the same workspace after the previous worker exits. The worker applies its immutable revision at startup and verifies the native configuration and model view. An API-backed Desktop reconnects to the replacement. The host owns the Desktop window's lifecycle and disposes the backend when the session ends.
+The adapter holds admission while it checks native thread ownership, active turns, queues and pending responses. A compatible replacement opens the same workspace after the previous worker exits. The worker applies its immutable revision at startup and verifies the native configuration and model view. An API-backed Desktop reconnects to the replacement and receives its new model list before the revision becomes current. The host owns the Desktop window's lifecycle and disposes the backend when the session ends.
 
 For official ChatGPT profiles, use `StartOfficialAsync` with a binding callback for the exact stored credential generation. `CodexNativeChatGptAccount.BindAsync` checks the effective native endpoints before sending credentials through the ephemeral account API and verifies the returned workspace identity. The official runtime obtains its catalogue from its authenticated native provider. A rejected credential closes admission to new execution and prompts the host to surface renewal for the bound account.
 

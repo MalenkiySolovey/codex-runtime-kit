@@ -134,6 +134,7 @@ public sealed class CodexManagedWorkspace
 public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
 {
     private readonly CodexManagedWorkspace _workspace = workspace ?? throw new ArgumentNullException(nameof(workspace));
+    internal CodexManagedWorkspace Workspace => _workspace;
 
     /// <summary>Records profile ownership for callers that only coordinate access to native history.</summary>
     public CodexThreadBinding BindNativeThread(Guid threadId, Guid profileId, Guid? parentThreadId = null) =>

@@ -9,6 +9,8 @@ namespace Codex.RuntimeKit.Desktop.Lifecycle;
 internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, CodexProfileRevision revision,
     string providerId, string? defaultModel, Guid workerId) : IDisposable
 {
+    private const string ConfiguredEffort = "model_reasoning_effort";
+
     private static readonly HashSet<string> ProtectedMethods = new(StringComparer.Ordinal)
     {
         "account/logout", "account/gatewayOAuth/login", "account/gatewayOAuth/cancel",
@@ -21,6 +23,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
     private readonly Dictionary<(Guid Connection, string Id), PendingRequest> _requests = [];
     private readonly Dictionary<Guid, ModelSelection> _selections = [];
     private readonly Dictionary<Guid, CodexTurnLease> _turns = [];
+    private readonly Dictionary<Guid, string> _nativeRollouts = [];
     private bool _disposed;
 
     public static bool IsExecutionBoundary(string? method) => method is
@@ -50,7 +53,14 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             return false;
         }
 
-        if (IsExecutionBoundary(method) && (!HasBoundRoute(parameters) || !HasBoundModel(parameters, thread))) return false;
+        var validatesSelection = IsExecutionBoundary(method) || method == "thread/settings/update";
+        var selection = default(ModelSelection);
+        if (validatesSelection &&
+            (!TryReadModelSelection(parameters, out selection) || !HasBoundRoute(method, parameters, thread, ref selection) ||
+                !HasBoundModel(thread, method == "thread/resume", selection))) return false;
+        if (method == "turn/settings/update" && parameters.ValueKind == JsonValueKind.Object &&
+            (HasValue(parameters, "model") || HasValue(parameters, "effort") || HasValue(parameters, "summary") ||
+                parameters.TryGetProperty("serviceTier", out _))) return false;
         if (!frame.TryGetProperty("id", out var id)) return true;
 
         lock (_sync)
@@ -71,34 +81,62 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 }
             }
 
-            _requests[key] = new(method, thread, IsExecutionBoundary(method)
-                ? new(ReadString(parameters, "model"), ReadString(parameters, "effort")) : default);
+            _requests[key] = new(method, thread, selection);
             return true;
         }
     }
 
-    public ReadOnlyMemory<byte> ApplyResumeDefault(JsonElement frame, ReadOnlyMemory<byte> payload)
+    public ReadOnlyMemory<byte> PrepareNativeRequest(JsonElement frame, ReadOnlyMemory<byte> payload)
     {
-        if (!frame.TryGetProperty("method", out var method) ||
-            !method.ValueEquals("thread/resume") || !frame.TryGetProperty("params", out var parameters) ||
-            parameters.ValueKind != JsonValueKind.Object ||
-            parameters.TryGetProperty("model", out var selected) && selected.ValueKind != JsonValueKind.Null)
+        if (!frame.TryGetProperty("method", out var method) || !IsThreadPreparation(method.GetString()) ||
+            !frame.TryGetProperty("params", out var parameters) || parameters.ValueKind != JsonValueKind.Object)
         {
             return payload;
         }
 
-        var model = ReadId(parameters, "threadId") is { } thread ? GetSelection(thread).Model ?? defaultModel : defaultModel;
-        if (model is null) return payload;
-
+        var hasToolOverrides = parameters.TryGetProperty("config", out var config) && config.ValueKind == JsonValueKind.Object &&
+            config.EnumerateObject().Any(property => IsDesktopToolOverride(property.Name));
+        var removeLegacyPath = method.ValueEquals("thread/resume") && parameters.TryGetProperty("path", out var path) &&
+            path.ValueKind != JsonValueKind.Null;
         // Native resume otherwise restores a model saved in the rollout before the profile revision changed.
+        var useResumeDefault = method.ValueEquals("thread/resume") &&
+            (!parameters.TryGetProperty("model", out var selected) || selected.ValueKind == JsonValueKind.Null);
+        var previous = useResumeDefault && ReadId(parameters, "threadId") is { } thread ? GetSelection(thread) : default;
+        var model = useResumeDefault ? previous.Model ?? defaultModel : null;
+        var effort = ReadString(config, ConfiguredEffort) is null ? previous.Effort : null;
+        if (!hasToolOverrides && !removeLegacyPath && model is null && effort is null) return payload;
+
         var request = JsonNode.Parse(payload.Span)!;
-        request["params"]!["model"] = model;
+        var nativeParameters = request["params"]!.AsObject();
+        if (model is not null) nativeParameters["model"] = model;
+        if (removeLegacyPath) nativeParameters.Remove("path");
+        if (hasToolOverrides)
+        {
+            // The Desktop's offered tools do not change the managed workspace's plugin or MCP policy.
+            var nativeConfig = nativeParameters["config"]!.AsObject();
+            foreach (var property in config.EnumerateObject())
+            {
+                if (IsDesktopToolOverride(property.Name)) nativeConfig.Remove(property.Name);
+            }
+        }
+        if (effort is not null)
+        {
+            var nativeConfig = nativeParameters["config"] as JsonObject ?? new JsonObject();
+            nativeConfig[ConfiguredEffort] = effort;
+            if (nativeConfig.Parent is null) nativeParameters["config"] = nativeConfig;
+        }
+
         return JsonSerializer.SerializeToUtf8Bytes(request);
     }
 
     public ReadOnlyMemory<byte>? InspectNativeFrame(JsonElement frame, ReadOnlyMemory<byte> payload,
-        Guid connection = default, Action<Guid, bool>? setSubscription = null)
+        Guid connection = default, Action<Guid, bool>? setSubscription = null) =>
+        InspectNativeFrame(frame, payload, out _, connection, setSubscription);
+
+    internal ReadOnlyMemory<byte>? InspectNativeFrame(JsonElement frame, ReadOnlyMemory<byte> payload,
+        out bool modelViewResponse, Guid connection, Action<Guid, bool>? setSubscription)
     {
+        modelViewResponse = false;
         lock (_sync)
         {
             if (_disposed) return null;
@@ -109,7 +147,10 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 if (thread is { } notified && !Owns(notified)) return null;
                 if (thread is { } completed && method.ValueEquals("turn/completed")) ReleaseTurn(completed);
                 if (thread is { } released && (method.ValueEquals("thread/closed") || method.ValueEquals("thread/archived")))
+                {
+                    _nativeRollouts.Remove(released);
                     setSubscription?.Invoke(released, false);
+                }
                 return payload;
             }
 
@@ -123,7 +164,13 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 return payload;
             }
 
-            if (request.Method is "thread/start" or "thread/fork")
+            modelViewResponse = request.Method == "model/list" && result.TryGetProperty("data", out var models) &&
+                models.ValueKind == JsonValueKind.Array;
+            if (request.Method == "thread/read" && request.Thread is { } readThread)
+            {
+                RememberNativeRollout(readThread, result);
+            }
+            else if (request.Method is "thread/start" or "thread/fork")
             {
                 var created = ReadThreadId(result) ?? throw new InvalidDataException("The native new thread ID is absent.");
                 bindings.BindNativeThread(created, revision, request.Thread);
@@ -155,7 +202,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             {
                 setSubscription?.Invoke(released, false);
             }
-            else if (request.Method == "turn/start" && request.Thread is { } started)
+            else if ((request.Method is "turn/start" or "thread/settings/update") && request.Thread is { } started)
             {
                 RecordSelection(started, request.Selection);
             }
@@ -167,6 +214,11 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
     internal ModelSelection GetSelection(Guid thread)
     {
         lock (_sync) return _selections.GetValueOrDefault(thread);
+    }
+
+    internal IReadOnlyDictionary<Guid, ModelSelection> SnapshotSelections()
+    {
+        lock (_sync) return new Dictionary<Guid, ModelSelection>(_selections);
     }
 
     internal void RecordSelection(Guid thread, ModelSelection selection)
@@ -199,36 +251,101 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.String
             ? property.GetString() : null;
 
+    private static bool HasValue(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null;
+
+    private static bool TryReadModelSelection(JsonElement parameters, out ModelSelection selection)
+    {
+        selection = new(ReadString(parameters, "model"), ReadString(parameters, "effort"));
+        if (parameters.ValueKind != JsonValueKind.Object || !HasValue(parameters, "collaborationMode")) return true;
+        var mode = parameters.GetProperty("collaborationMode");
+        if (mode.ValueKind != JsonValueKind.Object || !mode.TryGetProperty("settings", out var settings) ||
+            settings.ValueKind != JsonValueKind.Object || ReadString(settings, "model") is not { Length: > 0 } model) return false;
+        var effort = ReadString(settings, "reasoning_effort");
+        if (effort is null && HasValue(settings, "reasoning_effort")) return false;
+        // The native collaboration mode takes precedence over the top-level fields.
+        selection = new(model, effort);
+        return true;
+    }
+
     private static ModelSelection ConfirmThreadSelection(ModelSelection selection, JsonElement result) =>
         ReadString(result, "model") is { } effective && effective != selection.Model ? selection with { Model = null } : selection;
 
-    private bool HasBoundRoute(JsonElement parameters)
+    private static bool IsThreadPreparation(string? method) => method is "thread/start" or "thread/resume" or "thread/fork";
+
+    private static bool IsDesktopToolOverride(string name) => name is
+        "apps.connector_openai_olympic.default_tools_approval_mode" or "apps.connector_openai_olympic.approvals_reviewer" or
+        "mcp_servers.cua_repl" or "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled_tools" or
+        "apps.connector_openai_pages.tools" or "features.request_permissions_tool";
+
+    private bool HasBoundRoute(string method, JsonElement parameters, Guid? thread, ref ModelSelection selection)
     {
         if (parameters.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return true;
         if (parameters.ValueKind != JsonValueKind.Object) return false;
-        foreach (var field in new[] { "path", "history" })
+        if (parameters.TryGetProperty("history", out var history) && history.ValueKind != JsonValueKind.Null) return false;
+        if (parameters.TryGetProperty("path", out var suppliedPath) && suppliedPath.ValueKind != JsonValueKind.Null &&
+            (method != "thread/resume" || thread is not { } threadId || !MatchesNativeRollout(threadId, suppliedPath))) return false;
+
+        if (!parameters.TryGetProperty("config", out var config) || config.ValueKind == JsonValueKind.Null) return true;
+        if (config.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in config.EnumerateObject())
         {
-            if (parameters.TryGetProperty(field, out var value) && value.ValueKind != JsonValueKind.Null) return false;
+            if (!IsThreadPreparation(method)) return false;
+            if (IsDesktopToolOverride(property.Name)) continue;
+            if (property.Name != ConfiguredEffort || property.Value.ValueKind != JsonValueKind.String ||
+                property.Value.GetString() is not { Length: > 0 } configured || selection.Effort is not null && selection.Effort != configured)
+                return false;
+            selection = selection with { Effort = configured };
         }
 
-        return !parameters.TryGetProperty("config", out var config) ||
-            config.ValueKind == JsonValueKind.Null ||
-            config.ValueKind == JsonValueKind.Object && !config.EnumerateObject().Any();
+        return true;
     }
 
-    private bool HasBoundModel(JsonElement parameters, Guid? thread)
+    private void RememberNativeRollout(Guid threadId, JsonElement result)
     {
-        if (revision.CatalogPath is null || parameters.ValueKind != JsonValueKind.Object) return true;
-        var model = ReadString(parameters, "model");
-        var effort = ReadString(parameters, "effort");
+        _nativeRollouts.Remove(threadId);
+        if (ReadThreadId(result) != threadId || ReadString(result.GetProperty("thread"), "path") is not { } nativePath) return;
+        try
+        {
+            var canonical = bindings.Workspace.ResolveRolloutPath(nativePath);
+            if (File.Exists(canonical)) _nativeRollouts.Add(threadId, canonical);
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException) { }
+    }
+
+    private bool MatchesNativeRollout(Guid threadId, JsonElement suppliedPath)
+    {
+        if (suppliedPath.ValueKind != JsonValueKind.String || suppliedPath.GetString() is not { Length: > 0 } path) return false;
+        lock (_sync)
+        {
+            if (!_nativeRollouts.TryGetValue(threadId, out var expected)) return false;
+            if (OperatingSystem.IsWindows() && path.StartsWith(@"\\?\", StringComparison.Ordinal)) path = path[4..];
+            try
+            {
+                if (!Path.IsPathFullyQualified(path) || !CodexProfileRevisionStore.PathEquals(Path.GetFullPath(path), expected)) return false;
+                CodexProfileFiles.ValidateLocalPath(expected);
+                return File.Exists(expected);
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+            {
+                return false;
+            }
+        }
+    }
+
+    private bool HasBoundModel(Guid? thread, bool resume, ModelSelection selected)
+    {
+        if (revision.CatalogPath is null) return true;
+        var previous = thread is { } existing ? GetSelection(existing) : default;
+        var model = selected.Model ?? (resume ? previous.Model : null);
+        var effort = selected.Effort ?? (resume && selected.Model is null ? previous.Effort : null);
         if (model is null && effort is null) return true;
         try
         {
             CodexProfileFiles.ValidateLocalPath(revision.CatalogPath);
             var catalog = File.ReadAllBytes(revision.CatalogPath);
             if (CodexProfileRevisionStore.Hash(catalog) != revision.CatalogHash) return false;
-            var previous = thread is { } existing ? GetSelection(existing).Model : null;
-            CodexModelCatalog.ValidateSelection(catalog, new(model ?? previous ?? defaultModel, effort, null, null));
+            CodexModelCatalog.ValidateSelection(catalog, new(model ?? previous.Model ?? defaultModel, effort, null, null));
             return true;
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -251,6 +368,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             _turns.Clear();
             _requests.Clear();
             _selections.Clear();
+            _nativeRollouts.Clear();
         }
     }
 

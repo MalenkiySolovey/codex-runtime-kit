@@ -84,7 +84,7 @@ public sealed class CodexNativeProfileRefresh(
         return provider == CodexProfileConfiguration.ReadProvider(snapshot) &&
             config.TryGetProperty("mcp_oauth_credentials_store", out var mcpStore) && mcpStore.ValueEquals("file") &&
             (revision.CatalogPath is null || MatchesApiRoute(snapshot, config, provider)) &&
-            Matches(readback, expected, expected.Keys) &&
+            Matches(readback, expected, expected.Keys, allowAdditionalDesktopSettings: true) &&
             await VerifyModelViewAsync(worker, revision, expected, provider, cancellationToken).ConfigureAwait(false);
     }
 
@@ -212,10 +212,28 @@ public sealed class CodexNativeProfileRefresh(
         return config.TryGetProperty("model_provider", out var provider) ? provider.GetString() ?? "openai" : "openai";
     }
 
-    private static bool Matches(JsonElement readback, IReadOnlyDictionary<string, JsonElement> values, IEnumerable<string> keys)
+    private static bool Matches(JsonElement readback, IReadOnlyDictionary<string, JsonElement> values, IEnumerable<string> keys,
+        bool allowAdditionalDesktopSettings = false)
     {
         var config = readback.GetProperty("config");
-        return keys.All(key => ConfigEquals(values.GetValueOrDefault(key), config.TryGetProperty(key, out var value) ? value : default));
+        foreach (var key in keys)
+        {
+            var expected = values.GetValueOrDefault(key);
+            var observed = ReadField(config, key);
+            if (allowAdditionalDesktopSettings && key == "desktop" &&
+                expected.ValueKind == JsonValueKind.Object && observed.ValueKind == JsonValueKind.Object)
+            {
+                // The managed picker owns only its declared keys. Native Desktop also reads workspace settings from this table.
+                if (expected.EnumerateObject().Any(property => !ConfigEquals(property.Value, ReadField(observed, property.Name))))
+                    return false;
+            }
+            else if (!ConfigEquals(expected, observed))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool ConfigEquals(JsonElement left, JsonElement right)

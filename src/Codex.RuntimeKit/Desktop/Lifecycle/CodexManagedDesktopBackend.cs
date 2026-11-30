@@ -142,7 +142,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             if (_worker is not { } old || old.Revision.ProfileId != applied.ProfileId)
                 return CodexProfileRevisionState.RuntimeUnverified;
             if (old.Revision.RevisionId == desired.RevisionId)
-                return old.DesktopReady.Task.IsCompletedSuccessfully
+                return old.RevisionReady.IsCompletedSuccessfully
                     ? CodexProfileRevisionState.Current
                     : CodexProfileRevisionState.Pending;
             using var freeze = await old.Admission.TryAcquireReplacementAsync(
@@ -166,8 +166,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
                 if (retained.Count == 0) return CodexProfileRevisionState.Pending;
             }
 
-            var selections = retained.Values.SelectMany(snapshot => snapshot.Threads).Distinct()
-                .ToDictionary(thread => thread, old.Scope.GetSelection);
+            var selections = old.Scope.SnapshotSelections();
             // A successor may only open the native workspace after the previous writer has released it.
             using var transaction = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
             transaction.CancelAfter(TimeSpan.FromMinutes(2));
@@ -194,7 +193,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
 
         try
         {
-            await replacement.DesktopReady.Task.WaitAsync(TimeSpan.FromSeconds(35), _stopping.Token).ConfigureAwait(false);
+            await replacement.RevisionReady.WaitAsync(TimeSpan.FromSeconds(35), _stopping.Token).ConfigureAwait(false);
             return CodexProfileRevisionState.Current;
         }
         catch (TimeoutException)
@@ -211,6 +210,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         var prepared = new Dictionary<Connection, ClientWebSocket>();
         try
         {
+            foreach (var (thread, selection) in selections) worker.Scope.RecordSelection(thread, selection);
             foreach (var (connection, snapshot) in retained)
             {
                 if (connection.IsCancelled) continue;
@@ -221,14 +221,13 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
                 foreach (var threadId in snapshot.Threads)
                 {
                     _bindings.Resolve(threadId, revision);
-                    var selection = selections[threadId];
+                    var selection = selections.GetValueOrDefault(threadId);
                     var model = selection.Model ?? worker.DefaultModel;
                     var config = selection.Effort is null ? null : new { model_reasoning_effort = selection.Effort };
                     var restored = await client.RequestAsync("thread/resume", new { threadId, model, config, excludeTurns = true },
                         cancellationToken: cancellationToken).ConfigureAwait(false);
                     if (restored.GetProperty("thread").GetProperty("id").GetGuid() != threadId)
                         throw new InvalidDataException("The successor did not restore the bound native thread.");
-                    worker.Scope.RecordSelection(threadId, selection);
                 }
             }
 
@@ -452,7 +451,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
 
             link.Worker.Admission.ObserveDesktopFrame(frame, connection.Id);
             var initialized = connection.ObserveDesktopInitialization(frame);
-            var outbound = link.Worker.Scope.ApplyResumeDefault(frame, payload);
+            var outbound = link.Worker.Scope.PrepareNativeRequest(frame, payload);
             await link.SendAsync(outbound).ConfigureAwait(false);
             if (initialized && revisions?.Status.State == CodexProfileRevisionState.Pending)
                 NativeIdleBoundary?.Invoke(this, EventArgs.Empty);
@@ -482,11 +481,13 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
                     continue;
                 }
 
-                var outbound = link.Worker.Scope.InspectNativeFrame(frame, payload, connection.Id, connection.SetSubscription);
+                var outbound = link.Worker.Scope.InspectNativeFrame(frame, payload, out var modelViewResponse,
+                    connection.Id, connection.SetSubscription);
                 if (outbound is null) continue;
                 var isRequestOrEvent = frame.TryGetProperty("method", out var method);
                 if (isRequestOrEvent) link.Worker.Admission.ObserveNativeFrame(frame, connection.Id);
                 await connection.SendDesktopAsync(outbound.Value).ConfigureAwait(false);
+                if (modelViewResponse) link.Worker.DesktopModelView.TrySetResult();
                 if (!isRequestOrEvent)
                 {
                     if (connection.ObserveNativeInitialization(frame)) link.Worker.DesktopReady.TrySetResult();
@@ -535,6 +536,9 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     {
         public CodexDesktopBackendAdmission Admission { get; } = new();
         public TaskCompletionSource DesktopReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource DesktopModelView { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task RevisionReady => Revision.CatalogPath is null ? DesktopReady.Task :
+            Task.WhenAll(DesktopReady.Task, DesktopModelView.Task);
 
         public async ValueTask DisposeAsync()
         {

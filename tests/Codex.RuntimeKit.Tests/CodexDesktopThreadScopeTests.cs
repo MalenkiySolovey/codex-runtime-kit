@@ -57,12 +57,12 @@ public sealed class CodexDesktopThreadScopeTests
         using var scope = new CodexDesktopThreadScope(bindings, revision, "openai", "new-model", Guid.NewGuid());
 
         var implicitModel = Request(1, "thread/resume", new { threadId = thread });
-        using var forwarded = JsonDocument.Parse(scope.ApplyResumeDefault(implicitModel, JsonSerializer.SerializeToUtf8Bytes(implicitModel)));
+        using var forwarded = JsonDocument.Parse(scope.PrepareNativeRequest(implicitModel, JsonSerializer.SerializeToUtf8Bytes(implicitModel)));
         Assert.Equal("new-model", forwarded.RootElement.GetProperty("params").GetProperty("model").GetString());
 
         var explicitModel = Request(2, "thread/resume", new { threadId = thread, model = "selected-model" });
         var payload = JsonSerializer.SerializeToUtf8Bytes(explicitModel);
-        Assert.True(scope.ApplyResumeDefault(explicitModel, payload).Span.SequenceEqual(payload));
+        Assert.True(scope.PrepareNativeRequest(explicitModel, payload).Span.SequenceEqual(payload));
     }
 
     [Fact]
@@ -110,9 +110,97 @@ public sealed class CodexDesktopThreadScopeTests
         using var successor = new CodexDesktopThreadScope(bindings, revision, "openai", "new-default", Guid.NewGuid());
         successor.RecordSelection(thread, first.GetSelection(thread));
         var resume = Request(4, "thread/resume", new { threadId = thread });
-        using var restored = JsonDocument.Parse(successor.ApplyResumeDefault(resume, JsonSerializer.SerializeToUtf8Bytes(resume)));
+        using var restored = JsonDocument.Parse(successor.PrepareNativeRequest(resume, JsonSerializer.SerializeToUtf8Bytes(resume)));
         Assert.Equal("picked-model", restored.RootElement.GetProperty("params").GetProperty("model").GetString());
         Assert.Equal("high", successor.GetSelection(thread).Effort);
+    }
+
+    [Fact]
+    public void StockComposerStartsWithCatalogEffortAndManagedToolPolicy()
+    {
+        using var directory = new TemporaryDirectory();
+        var catalog = Path.Combine(directory.Path, "models.json");
+        var format = CodexModelCatalogFormat.OpenReasoningModelInfo;
+        var item = CodexModelCatalog.BuildEntry(new("bound-model", "Bound model", ["medium", "max"], "medium", 16000, 16000), format);
+        var bytes = System.Text.Encoding.UTF8.GetBytes(CodexModelCatalog.Serialize([item], format));
+        File.WriteAllBytes(catalog, bytes);
+        var revision = Revision(Guid.NewGuid()) with { CatalogPath = catalog, CatalogHash = CodexProfileRevisionStore.Hash(bytes) };
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        using var scope = new CodexDesktopThreadScope(bindings, revision, "bound-provider", "bound-model", Guid.NewGuid());
+        var overrides = new Dictionary<string, object>
+        {
+            ["model_reasoning_effort"] = "max",
+            ["mcp_servers.cua_repl"] = new { command = "renderer-tool" },
+            ["apps.connector_openai_olympic.approvals_reviewer"] = "renderer-reviewer",
+        };
+        var start = Request(1, "thread/start", new { model = "bound-model", config = overrides });
+        Assert.True(scope.TryAdmit(start));
+        using var forwarded = JsonDocument.Parse(scope.PrepareNativeRequest(start, JsonSerializer.SerializeToUtf8Bytes(start)));
+        var nativeConfig = forwarded.RootElement.GetProperty("params").GetProperty("config");
+        Assert.Single(nativeConfig.EnumerateObject());
+        Assert.Equal("max", nativeConfig.GetProperty("model_reasoning_effort").GetString());
+        overrides["model_reasoning_effort"] = "ultra";
+        Assert.False(scope.TryAdmit(Request(2, "thread/start", new { model = "bound-model", config = overrides })));
+        overrides["model_reasoning_effort"] = "medium";
+        overrides["model_provider"] = "different-provider";
+        Assert.False(scope.TryAdmit(Request(3, "thread/start", new { model = "bound-model", config = overrides })));
+
+        var threadId = Guid.NewGuid();
+        bindings.BindNativeThread(threadId, revision);
+        Assert.False(scope.TryAdmit(Request(4, "turn/start", new
+        {
+            threadId,
+            model = "bound-model",
+            effort = "max",
+            collaborationMode = new { mode = "default", settings = new { model = "bound-model", reasoning_effort = "ultra" } },
+        })));
+        Assert.False(scope.TryAdmit(Request(5, "thread/settings/update", new { threadId, model = "foreign-model" })));
+        Assert.False(scope.TryAdmit(Request(6, "turn/settings/update", new { threadId, effort = "medium" })));
+        Assert.True(scope.TryAdmit(Request(7, "turn/start", new
+        {
+            threadId,
+            collaborationMode = new { mode = "default", settings = new { model = "bound-model", reasoning_effort = "max" } },
+        })));
+        var turn = JsonSerializer.SerializeToElement(new { id = 7, result = new { turn = new { id = Guid.NewGuid() } } });
+        scope.InspectNativeFrame(turn, JsonSerializer.SerializeToUtf8Bytes(turn));
+        Assert.Equal(new CodexDesktopThreadScope.ModelSelection("bound-model", "max"), scope.SnapshotSelections()[threadId]);
+    }
+
+    [Fact]
+    public void StockResumeMayEchoOnlyItsOwnNativeRolloutAndCannotReplaceHistory()
+    {
+        using var directory = new TemporaryDirectory();
+        var workspace = new CodexManagedWorkspace(directory.Path);
+        var bindings = new CodexThreadBindings(workspace);
+        var revision = Revision(Guid.NewGuid());
+        var threadId = Guid.NewGuid();
+        bindings.BindNativeThread(threadId, revision);
+        Directory.CreateDirectory(workspace.SessionsDirectory);
+        var rollout = Path.Combine(workspace.SessionsDirectory, "confirmed.jsonl");
+        var otherRollout = Path.Combine(workspace.SessionsDirectory, "different.jsonl");
+        File.WriteAllText(rollout, "");
+        File.WriteAllText(otherRollout, "");
+        using var scope = new CodexDesktopThreadScope(bindings, revision, "openai", "profile-model", Guid.NewGuid());
+
+        Assert.False(scope.TryAdmit(Request(1, "thread/resume", new { threadId, path = rollout })));
+        Assert.True(scope.TryAdmit(Request(2, "thread/read", new { threadId })));
+        var native = JsonSerializer.SerializeToElement(new { id = 2, result = new { thread = new { id = threadId, path = rollout } } });
+        scope.InspectNativeFrame(native, JsonSerializer.SerializeToUtf8Bytes(native));
+        Assert.False(scope.TryAdmit(Request(3, "thread/resume", new { threadId, path = otherRollout })));
+        Assert.False(scope.TryAdmit(Request(4, "thread/resume", new { threadId, path = rollout, history = Array.Empty<object>() })));
+
+        var request = Request(5, "thread/resume", new
+        {
+            threadId,
+            path = OperatingSystem.IsWindows() ? @"\\?\" + rollout : rollout,
+            config = new Dictionary<string, bool> { ["features.request_permissions_tool"] = true },
+        });
+        Assert.True(scope.TryAdmit(request));
+        using var forwarded = JsonDocument.Parse(scope.PrepareNativeRequest(request, JsonSerializer.SerializeToUtf8Bytes(request)));
+        var parameters = forwarded.RootElement.GetProperty("params");
+        Assert.False(parameters.TryGetProperty("path", out _));
+        Assert.Empty(parameters.GetProperty("config").EnumerateObject());
+        Assert.Equal(threadId, parameters.GetProperty("threadId").GetGuid());
     }
 
     private static JsonElement Request(int id, string method, object parameters) =>
