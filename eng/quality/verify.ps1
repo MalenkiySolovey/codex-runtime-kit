@@ -121,8 +121,12 @@ using var folder = typeof(CodexDesktopProfileFolderAttachment).Assembly.GetManif
     "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopProfileFolder.js");
 var profile = new CodexProfileFiles(System.IO.Path.GetFullPath("fixture-profiles"), System.Guid.NewGuid(), false);
 var effective = CodexProfileConfiguration.Compose(profile, "model = \"fixture-model\"", new CodexIsolatedConfig(null));
+Func<CodexAppServerMultiplexer, Guid, CodexProfileRevisionStatus> revision = (multiplexer, profileId) =>
+    multiplexer.GetRevision(profileId);
+Func<CodexAppServerMultiplexer, Guid, Guid, Task<CodexThreadMigrationProposal>> migration = (multiplexer, threadId, target) =>
+    multiplexer.ProposeMigrationAsync(threadId, target);
 if (rendererPackage is null || template is null || template.Length == 0 || folder is null || folder.Length == 0 ||
-    CodexProfileConfiguration.ReadModelSettings(effective).Model != "fixture-model")
+    CodexProfileConfiguration.ReadModelSettings(effective).Model != "fixture-model" || revision is null || migration is null)
     throw new System.InvalidOperationException("Packaged Desktop resources failed verification.");
 Console.WriteLine($"{validation.IsValid}:{clientOptions.ClientInfo.Name}");
 '@ | Set-Content -LiteralPath $consumerProgram -Encoding utf8

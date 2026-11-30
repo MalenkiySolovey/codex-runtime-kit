@@ -13,7 +13,7 @@ using Microsoft.Win32.SafeHandles;
 namespace Codex.RuntimeKit.AppServer;
 
 /// <summary>One caller-owned native worker and its capability-authenticated loopback transport.</summary>
-internal sealed class CodexNativeWebSocket : IAsyncDisposable
+internal sealed class CodexNativeWebSocket : ICodexMultiplexerProcess
 {
     private readonly Process _process;
     private readonly DateTimeOffset _startedAt;
@@ -23,6 +23,7 @@ internal sealed class CodexNativeWebSocket : IAsyncDisposable
     private readonly IAppServerProcessLifecycleObserver? _observer;
     private readonly WindowsCodexDesktopListenerOwnerResolver _identity = new();
     private SafeFileHandle? _job;
+    private bool _exitConfirmed;
 
     private CodexNativeWebSocket(Process process, DateTimeOffset startedAt, string executable, string token, int port,
         IAppServerProcessLifecycleObserver? observer)
@@ -37,6 +38,16 @@ internal sealed class CodexNativeWebSocket : IAsyncDisposable
 
     private bool IsOwned => !_process.HasExited && CodexProcessLifecycle.TryGetStartTime(_process) == _startedAt &&
         CodexProfileRevisionStore.PathEquals(CodexProcessLifecycle.TryGetExecutablePath(_process), _executable);
+
+    internal int ProcessId => _process.Id;
+    internal DateTimeOffset StartedAt => _startedAt;
+    internal bool HasExited => Volatile.Read(ref _exitConfirmed) || _process.HasExited;
+
+    int ICodexMultiplexerProcess.ProcessId => ProcessId;
+    DateTimeOffset ICodexMultiplexerProcess.StartedAt => StartedAt;
+    bool ICodexMultiplexerProcess.HasExited => HasExited;
+    async Task<WebSocket> ICodexMultiplexerProcess.ConnectAsync(CancellationToken cancellationToken) =>
+        await ConnectAsync(cancellationToken).ConfigureAwait(false);
 
     public static async Task<CodexNativeWebSocket> StartAsync(AppServerClientOptions options, CancellationToken cancellationToken)
     {
@@ -134,29 +145,46 @@ internal sealed class CodexNativeWebSocket : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        try
+        if (Volatile.Read(ref _exitConfirmed)) return;
+        if (!_process.HasExited)
         {
+            if (!IsOwned)
+                throw new IOException("Could not verify the App Server being stopped.");
             _process.StandardInput.Close();
-            if (IsOwned)
+            try
             {
-                // The standalone WebSocket listener has no shutdown RPC. The owner verifies the
-                // idle boundary before retiring a worker and waits for its exact process to exit.
+                // There is no shutdown RPC for the standalone WebSocket listener.
                 _process.Kill(entireProcessTree: false);
-                await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)).ConfigureAwait(false);
             }
-
-            if (!_process.HasExited) throw new IOException("Could not confirm that the owned Codex worker exited.");
-            _observer?.UnregisterExitedProcess(_process.Id);
+            catch (InvalidOperationException) when (_process.HasExited) { }
         }
+
+        // This job belongs solely to the worker. Close it before checking exit so helper
+        // processes cannot hold inherited output pipes open after the worker has terminated.
+        Interlocked.Exchange(ref _job, null)?.Dispose();
+        var deadline = Stopwatch.StartNew();
+        while (!_process.HasExited && deadline.Elapsed < TimeSpan.FromSeconds(15))
+            await Task.Delay(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+        if (!_process.HasExited) throw new IOException("Could not confirm that the owned Codex worker exited.");
+
+        try { _observer?.UnregisterExitedProcess(_process.Id); }
         finally
         {
-            _job?.Dispose();
+            Volatile.Write(ref _exitConfirmed, true);
             _process.Dispose();
         }
     }
 }
 
-internal sealed class CodexNativeWebSocketRequests(ClientWebSocket socket, bool leaveOpen = false) : ICodexAppServerRequests, IDisposable
+internal interface ICodexMultiplexerProcess : IAsyncDisposable
+{
+    int ProcessId { get; }
+    DateTimeOffset StartedAt { get; }
+    bool HasExited { get; }
+    Task<WebSocket> ConnectAsync(CancellationToken cancellationToken);
+}
+
+internal sealed class CodexNativeWebSocketRequests(WebSocket socket, bool leaveOpen = false) : ICodexAppServerRequests, IDisposable
 {
     private int _requestId;
 
@@ -169,12 +197,13 @@ internal sealed class CodexNativeWebSocketRequests(ClientWebSocket socket, bool 
         }), cancellationToken).ConfigureAwait(false);
     }
 
-    internal async Task InitializeAsync(JsonElement parameters, CancellationToken cancellationToken, bool sendInitialized = true)
+    internal async Task<JsonElement> InitializeAsync(JsonElement parameters, CancellationToken cancellationToken, bool sendInitialized = true)
     {
-        await RequestAsync("initialize", parameters, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var result = await RequestAsync("initialize", parameters, cancellationToken: cancellationToken).ConfigureAwait(false);
         if (sendInitialized)
             await socket.SendAsync("{\"method\":\"initialized\"}"u8.ToArray(), WebSocketMessageType.Text, true,
                 cancellationToken).ConfigureAwait(false);
+        return result;
     }
 
     public async Task<JsonElement> RequestAsync(string method, object? parameters = null, TimeSpan? timeout = null,

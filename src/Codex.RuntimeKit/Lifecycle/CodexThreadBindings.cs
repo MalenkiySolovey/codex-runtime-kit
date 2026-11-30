@@ -12,7 +12,10 @@ public sealed record CodexThreadBinding(Guid ThreadId, Guid ProfileId, int Gener
     public string? InitialProfileRevisionId { get; init; }
 }
 
-public sealed record CodexTurnBinding(CodexThreadBinding Thread, CodexProfileRevision Revision, Guid WorkerId, Guid ExecutionId);
+public sealed record CodexTurnBinding(CodexThreadBinding Thread, CodexProfileRevision Revision, Guid WorkerId, Guid ExecutionId)
+{
+    public long WorkerGeneration { get; init; }
+}
 
 /// <summary>Shared paths used by native Codex, plus the managed metadata and writer coordination beside them.</summary>
 public sealed class CodexManagedWorkspace
@@ -112,6 +115,14 @@ public sealed class CodexManagedWorkspace
         }
     }
 
+    internal FileStream AcquireManagedBackendLease(bool exclusive)
+    {
+        var path = Path.Combine(RootDirectory, ".managed-backend.lock");
+        CodexProfileFiles.ValidateLocalPath(path);
+        Directory.CreateDirectory(RootDirectory);
+        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, exclusive ? FileShare.None : FileShare.ReadWrite);
+    }
+
     /// <summary>Serializes native initialization for callers using the same local workspace.</summary>
     public async Task<FileStream> AcquireStartupLeaseAsync(CancellationToken cancellationToken = default)
     {
@@ -153,7 +164,15 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
         return RecordBinding(threadId, revision.ProfileId, parentThreadId, revision);
     }
 
-    private CodexThreadBinding RecordBinding(Guid threadId, Guid profileId, Guid? parentThreadId, CodexProfileRevision? revision)
+    internal CodexThreadBinding BindNativeMigration(Guid threadId, CodexProfileRevision target, Guid parentThreadId,
+        CodexProfileRevision source)
+    {
+        Resolve(parentThreadId, source);
+        return RecordBinding(threadId, target.ProfileId, parentThreadId, target, source);
+    }
+
+    private CodexThreadBinding RecordBinding(Guid threadId, Guid profileId, Guid? parentThreadId, CodexProfileRevision? revision,
+        CodexProfileRevision? parentRevision = null)
     {
         if (threadId == Guid.Empty || profileId == Guid.Empty || parentThreadId == threadId)
         {
@@ -163,7 +182,7 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
         if (parentThreadId is { } parent)
         {
             if (revision is null) Resolve(parent, profileId);
-            else Resolve(parent, revision);
+            else Resolve(parent, parentRevision ?? revision);
         }
         var path = BindingPath(threadId);
         Directory.CreateDirectory(_workspace.BindingsDirectory);
@@ -204,17 +223,29 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
 
     public CodexThreadBinding Resolve(Guid threadId, Guid authorizedProfileId)
     {
+        var binding = ReadBinding(threadId);
+        if (binding.ProfileId != authorizedProfileId)
+            throw new UnauthorizedAccessException("The native thread is bound to another connection.");
+
+        return binding;
+    }
+
+    /// <summary>Reads managed ownership without granting execution rights.</summary>
+    public CodexThreadBinding? Find(Guid threadId)
+    {
+        try { return ReadBinding(threadId); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
+    private CodexThreadBinding ReadBinding(Guid threadId)
+    {
         var path = BindingPath(threadId);
         using var stream = File.OpenRead(path);
         var binding = JsonSerializer.Deserialize<CodexThreadBinding>(stream);
-        if (binding is null || binding.ThreadId != threadId || binding.Generation <= 0)
+        if (binding is null || binding.ThreadId != threadId || binding.Generation <= 0 || binding.ProfileId == Guid.Empty)
         {
             throw new InvalidDataException("The native thread binding is invalid.");
-        }
-
-        if (binding.ProfileId == Guid.Empty || binding.ProfileId != authorizedProfileId)
-        {
-            throw new UnauthorizedAccessException("The native thread is bound to another connection.");
         }
 
         return binding;
@@ -235,7 +266,11 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
     }
 
     public CodexTurnLease AcquireTurn(Guid threadId, Guid authorizedProfileId, CodexProfileRevision appliedRevision,
-        string eligibleRevisionId, Guid workerId, Guid executionId)
+        string eligibleRevisionId, Guid workerId, Guid executionId) =>
+        AcquireTurn(threadId, authorizedProfileId, appliedRevision, eligibleRevisionId, workerId, executionId, 0);
+
+    internal CodexTurnLease AcquireTurn(Guid threadId, Guid authorizedProfileId, CodexProfileRevision appliedRevision,
+        string eligibleRevisionId, Guid workerId, Guid executionId, long workerGeneration)
     {
         ArgumentNullException.ThrowIfNull(appliedRevision);
         if (appliedRevision.ProfileId != authorizedProfileId)
@@ -249,7 +284,8 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
             throw new InvalidOperationException("The worker is not on an eligible revision for this execution.");
         }
 
-        return new CodexTurnLease(new(thread, appliedRevision, workerId, executionId), AcquireWriter(threadId));
+        return new CodexTurnLease(new(thread, appliedRevision, workerId, executionId) { WorkerGeneration = workerGeneration },
+            AcquireWriter(threadId));
     }
 
     public IDisposable AcquireThreadWriter(Guid threadId, Guid authorizedProfileId)

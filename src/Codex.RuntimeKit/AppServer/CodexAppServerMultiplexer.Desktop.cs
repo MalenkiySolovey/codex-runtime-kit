@@ -1,0 +1,306 @@
+using System.Net.WebSockets;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading.Channels;
+using static Codex.RuntimeKit.AppServer.CodexMultiplexerProtocol;
+
+namespace Codex.RuntimeKit.AppServer;
+
+public sealed partial class CodexAppServerMultiplexer
+{
+    internal async Task RunDesktopAsync(WebSocket socket, CancellationToken cancellationToken)
+    {
+        await using var desktop = new DesktopClient(this, socket, cancellationToken);
+        if (Interlocked.CompareExchange(ref _desktop, desktop, null) is not null) return;
+        Interlocked.Increment(ref _desktopConnections);
+        Volatile.Write(ref _desktopHandshakeFailure, null);
+        try { await desktop.RunAsync().ConfigureAwait(false); }
+        finally
+        {
+            Interlocked.CompareExchange(ref _desktop, null, desktop);
+            lock (_selection) _desktopThread = null;
+        }
+    }
+
+    private async Task<JsonElement> InitializeDesktopAsync(JsonElement parameters, CancellationToken cancellationToken)
+    {
+        var entry = GetProfile(DefaultProfileId);
+        await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var revision = await entry.Revisions.AcquireExecutionAsync(cancellationToken).ConfigureAwait(false);
+            var preexisting = entry.Worker is not null;
+            var worker = await GetWorkerAsync(entry, cancellationToken).ConfigureAwait(false);
+            if (!preexisting) return worker.Initialize;
+            using var handshake = new CodexNativeWebSocketRequests(await worker.Native.ConnectAsync(cancellationToken).ConfigureAwait(false));
+            var response = await handshake.InitializeAsync(parameters, cancellationToken).ConfigureAwait(false);
+            VerifyVersion(response);
+            return response;
+        }
+        finally { entry.Gate.Release(); }
+    }
+
+    private void PublishThread(Worker worker, JsonElement frame)
+    {
+        if (_profiles.TryGetValue(worker.Revision.ProfileId, out var entry) && Volatile.Read(ref entry.Worker) == worker)
+            Volatile.Read(ref _desktop)?.Publish(frame);
+    }
+
+    private sealed class DesktopClient : IAsyncDisposable
+    {
+        private readonly CodexAppServerMultiplexer _host;
+        private readonly WebSocket _socket;
+        private readonly CancellationTokenSource _stop;
+        private readonly Channel<byte[]> _outbound = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(128)
+        {
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.Wait,
+        });
+        private readonly object _state = new();
+        private readonly Dictionary<string, TaskCompletionSource> _requests = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (Worker Worker, ServerCall Call)> _offers = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _optOut = new(StringComparer.Ordinal);
+        private readonly Guid _id = Guid.NewGuid();
+        private JsonElement? _nativeInitialize;
+        private long _nextOffer;
+        private int _queuedBytes;
+        private bool _initialized;
+
+        public DesktopClient(CodexAppServerMultiplexer host, WebSocket socket, CancellationToken request)
+        {
+            _host = host;
+            _socket = socket;
+            _stop = CancellationTokenSource.CreateLinkedTokenSource(host._stop.Token, request);
+        }
+
+        public JsonElement? NativeInitialize { get { lock (_state) return _nativeInitialize; } }
+        public Guid Id => _id;
+        public bool Initialized { get { lock (_state) return _initialized; } }
+
+        public async Task RunAsync()
+        {
+            var write = WriteAsync();
+            using var buffer = new MemoryStream();
+            try
+            {
+                while (await CodexNativeSocketMessage.ReadAsync(_socket, buffer, _stop.Token).ConfigureAwait(false) is { } packet)
+                {
+                    if (packet.Length > 4 * 1024 * 1024) throw new InvalidDataException("A Desktop App Server request exceeded the limit.");
+                    using var document = JsonDocument.Parse(packet);
+                    var frame = document.RootElement;
+                    var id = Property(frame, "id");
+                    var method = ReadString(frame, "method");
+                    if (method == "initialize")
+                    {
+                        await InitializeAsync(frame, id).ConfigureAwait(false);
+                        continue;
+                    }
+                    if (method is null)
+                    {
+                        await ReplyAsync(frame, id).ConfigureAwait(false);
+                        continue;
+                    }
+                    if (id.ValueKind == JsonValueKind.Undefined) continue; // initialized is the only supported client notification.
+                    if (RequestKey(id) is not { } key) throw new InvalidDataException("Invalid Desktop App Server request ID.");
+                    if (!TryBegin(key, id)) continue;
+                    _ = DispatchAsync(frame.Clone(), method, key);
+                }
+            }
+            catch (Exception exception) when (IsManagedFailure(exception) || exception is OperationCanceledException or ArgumentException)
+            {
+                // Only this frontend is detached. Its worker connections are independent.
+                if (!Initialized) Volatile.Write(ref _host._desktopHandshakeFailure, "desktop.handshake.invalid-or-closed");
+            }
+            finally
+            {
+                await _stop.CancelAsync().ConfigureAwait(false);
+                Task[] pending;
+                lock (_state) pending = _requests.Values.Select(request => request.Task).ToArray();
+                await Task.WhenAll(pending).ConfigureAwait(false);
+                _outbound.Writer.TryComplete();
+                await write.ConfigureAwait(false);
+            }
+        }
+
+        private async Task InitializeAsync(JsonElement frame, JsonElement id)
+        {
+            if (RequestKey(id) is null || NativeInitialize is not null)
+                throw new InvalidDataException("Unexpected Desktop App Server initialize.");
+            var parameters = Property(frame, "params");
+            if (parameters.ValueKind != JsonValueKind.Object || Property(parameters, "clientInfo").ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("The Desktop handshake omitted its client identity.");
+            var native = JsonNode.Parse(parameters.GetRawText())!.AsObject();
+            lock (_state)
+            {
+                if (native["capabilities"] is JsonObject capabilities && capabilities["optOutNotificationMethods"] is JsonArray optOut)
+                {
+                    foreach (var method in optOut)
+                        if (method is JsonValue value && value.TryGetValue<string>(out var name)) _optOut.Add(name);
+                    capabilities.Remove("optOutNotificationMethods");
+                }
+                _nativeInitialize = JsonSerializer.SerializeToElement(native);
+            }
+            try
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(75));
+                var result = await _host.InitializeDesktopAsync(NativeInitialize!.Value, deadline.Token).ConfigureAwait(false);
+                lock (_state)
+                {
+                    _initialized = Offer(JsonSerializer.SerializeToElement(new { id, result }));
+                    if (_initialized) _host._desktopReady.TrySetResult();
+                }
+            }
+            catch (Exception exception) when (IsManagedFailure(exception) || exception is OperationCanceledException)
+            {
+                var failure = exception switch
+                {
+                    NotSupportedException => "desktop.handshake.version-unverified",
+                    OperationCanceledException => "desktop.handshake.timeout",
+                    UnauthorizedAccessException => "desktop.handshake.authorization-unverified",
+                    _ => "desktop.handshake.worker-unverified",
+                };
+                Volatile.Write(ref _host._desktopHandshakeFailure, failure);
+                Offer(Error(id, "The selected App Server could not complete its verified handshake."));
+            }
+        }
+
+        private bool TryBegin(string key, JsonElement id)
+        {
+            lock (_state)
+            {
+                if (!_initialized)
+                {
+                    Offer(Error(id, "Initialize the managed App Server connection first."));
+                    return false;
+                }
+                if (_requests.ContainsKey(key)) throw new InvalidDataException("Desktop reused a pending request ID.");
+                if (_requests.Count >= 64)
+                {
+                    Offer(Error(id, "The managed App Server request queue is full."));
+                    return false;
+                }
+                _requests.Add(key, new(TaskCreationOptions.RunContinuationsAsynchronously));
+                return true;
+            }
+        }
+
+        private async Task DispatchAsync(JsonElement frame, string method, string key)
+        {
+            var id = Property(frame, "id");
+            try
+            {
+                var response = await _host.RouteAsync(method, Property(frame, "params"), null, null, true, _stop.Token).ConfigureAwait(false);
+                Offer(WithId(response, id));
+            }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+            catch (Exception exception) when (IsManagedFailure(exception) || exception is ArgumentException or FormatException or OperationCanceledException)
+            {
+                var message = exception is CodexMultiplexerException managed ? managed.Message
+                    : "The managed App Server could not verify the request for its owning profile.";
+                Offer(Error(id, message));
+            }
+            finally
+            {
+                lock (_state)
+                {
+                    if (_requests.Remove(key, out var finished)) finished.TrySetResult();
+                }
+            }
+        }
+
+        public void Publish(JsonElement frame)
+        {
+            lock (_state)
+            {
+                if (_initialized && ReadString(frame, "method") is { } method && !_optOut.Contains(method))
+                    Offer(frame);
+            }
+        }
+
+        public bool TryOffer(Worker worker, ServerCall call, JsonElement frame)
+        {
+            lock (_state)
+            {
+                if (!_initialized || _offers.Count >= 64) return false;
+                var id = $"managed:{_id:N}:{checked(++_nextOffer)}";
+                if (!Offer(WithId(frame, JsonSerializer.SerializeToElement(id)))) return false;
+                call.FrontendId = id;
+                _offers.Add(id, (worker, call));
+                return true;
+            }
+        }
+
+        private async Task ReplyAsync(JsonElement frame, JsonElement id)
+        {
+            if (id.ValueKind != JsonValueKind.String || id.GetString() is not { } key ||
+                (Property(frame, "result").ValueKind != JsonValueKind.Undefined) ==
+                (Property(frame, "error").ValueKind != JsonValueKind.Undefined)) return;
+            (Worker Worker, ServerCall Call) offer;
+            lock (_state)
+            {
+                if (!_offers.TryGetValue(key, out offer)) return;
+            }
+            await offer.Worker.SendApprovalAsync(offer.Call, frame, _stop.Token).ConfigureAwait(false);
+        }
+
+        public void Forget(ServerCall call)
+        {
+            lock (_state)
+            {
+                if (call.FrontendId is { } key) _offers.Remove(key);
+            }
+        }
+
+        public void Resolve(ServerCall call, JsonElement frame)
+        {
+            lock (_state)
+            {
+                if (call.FrontendId is not { } key || !_offers.Remove(key) || _optOut.Contains("serverRequest/resolved")) return;
+                var outbound = JsonNode.Parse(frame.GetRawText())!;
+                outbound["params"]!["requestId"] = key;
+                Offer(JsonSerializer.SerializeToElement(outbound));
+            }
+        }
+
+        private bool Offer(JsonElement frame)
+        {
+            if (_stop.IsCancellationRequested) return false;
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(frame);
+            if (Interlocked.Add(ref _queuedBytes, bytes.Length) <= 32 * 1024 * 1024 && _outbound.Writer.TryWrite(bytes))
+                return true;
+            Interlocked.Add(ref _queuedBytes, -bytes.Length);
+            _stop.Cancel();
+            return false;
+        }
+
+        private async Task WriteAsync()
+        {
+            try
+            {
+                await foreach (var bytes in _outbound.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
+                {
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                    deadline.CancelAfter(TimeSpan.FromSeconds(10));
+                    try { await _socket.SendAsync(bytes, WebSocketMessageType.Text, true, deadline.Token).ConfigureAwait(false); }
+                    finally { Interlocked.Add(ref _queuedBytes, -bytes.Length); }
+                }
+            }
+            catch (Exception exception) when (IsManagedFailure(exception) || exception is OperationCanceledException)
+            {
+                _stop.Cancel();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stop.CancelAsync().ConfigureAwait(false);
+            (Worker Worker, ServerCall Call)[] offers;
+            lock (_state) offers = _offers.Values.ToArray();
+            await Task.WhenAll(offers.Select(offer => offer.Worker.SendApprovalAsync(offer.Call,
+                Error(offer.Call.NativeId, "The owning Desktop disconnected before replying."), CancellationToken.None))).ConfigureAwait(false);
+            _socket.Dispose();
+            _stop.Dispose();
+        }
+    }
+}

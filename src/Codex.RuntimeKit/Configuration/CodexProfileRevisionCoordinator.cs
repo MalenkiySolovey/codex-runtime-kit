@@ -39,6 +39,13 @@ public sealed class CodexProfileRevisionCoordinator
 
     public event EventHandler? StatusChanged;
 
+    internal void PermitRevalidationAfterOwnedExit()
+    {
+        var old = Status;
+        if (old.State == CodexProfileRevisionState.RuntimeUnverified)
+            Volatile.Write(ref _status, old with { State = CodexProfileRevisionState.Pending });
+    }
+
     public async Task ObserveAsync(CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);

@@ -4,7 +4,7 @@
 
 - Target framework: `net10.0`
 - Package ID: `Codex.RuntimeKit`
-- Package version: `0.1.0-preview.15`
+- Package version: `0.1.0-preview.16`
 - Dependencies: Esprima 3.0.6 and Tomlyn 2.10.1
 
 The library owns runtime discovery, the app-server transport, and Desktop app control. The host keeps account selection, credential storage, routing policy, application settings, UI, and application process registries.
@@ -105,6 +105,33 @@ On the qualified Windows build, the adapter keeps the existing ChatGPT Desktop c
 Shared installed plugins, skills and rules use the native workspace. The supported native MCP OAuth store uses the Windows keyring or a file under `CODEX_HOME`. The managed adapter selects the workspace-local file mode to avoid reading the unmanaged keyring, requires the credential file to be absent, and rejects OAuth sign-in on that shared path. MCP OAuth requires a private credential scope.
 
 `CodexDesktopProfileFolderAttachment` adds an action in the verified Codex header on Windows build `26.1120.6357.0`. The debug transport connects directly to the verified loopback listener. The host supplies the actual bound profile. The renderer signals the folder action, and the host validates and opens the canonical directory.
+
+### Multiple connections in a managed Desktop
+
+`CodexManagedDesktopBackend.StartMultiplexerAsync` hosts the same verified Desktop listener with a lazy pool of native workers for Windows Store `26.1120.6357.0` and CLI `0.171.0-alpha.13.2`. Supply a `CodexMultiplexerProfile` for each concrete saved account or API connection. Each supplies its canonical files, initial verified revision, revision callback, and native authorization callback for an official account. The same pool is available without a Desktop transport through `CodexAppServerMultiplexer`.
+
+The pool holds one managed backend lease on the workspace. Native workers use the same `CODEX_HOME` and SQLite paths. Native Codex owns the history, archive, pagination, and native writer locks. An owned App Server runs with its immutable revision, private logs and temporary directory, and private authorization. An idle replacement revalidates the native profile and restores the verified subscriptions before admitting new execution. A disconnected worker keeps its writer leases while the outcome of an operation is unconfirmed.
+
+| Consumer operation | RuntimeKit contract |
+| --- | --- |
+| Select the default for new chats | `ListProfiles`, `DefaultProfileId`, `SetDefaultProfile`. Allocation snapshots the selected connection and commits ownership before returning a native thread ID. |
+| Open an existing chat | `FindThreadOwner`, `RequestAsync("thread/read", ...)`, `RequestAsync("thread/resume", ...)`. Unknown ownership allows a native history read. Execution requires the complete saved binding. |
+| Select a composer view | Pass `contextThreadId` to an explicit profile read or call `SetDesktopThread` with the host's verified selection. Passing null restores the global view. Native picker integration supplies this context in a later UI stage. |
+| Read profile data or prepare an explicit chat | Pass `profileId` to the classified `RequestAsync` calls. `GetProfileFiles` exposes the canonical files for that connection. Global writes are refused. |
+| Send, steer, queue or stop | Call the classified native method with the thread ID and the installed protocol's turn ID where required. `GetExecution` reports the pinned profile revision, worker generation, native turn and managed execution ID. |
+| Move an idle conversation | `ProposeMigrationAsync` verifies a completed native boundary, model and context. `MigrateIdleThreadAsync` requires host authorization for the exact proposal, rechecks it, and makes a native fork with a new UUID and the original as its parent. |
+| Inspect or recover a worker | `GetRevision`, `GetWorkers`, `GetDesktopStatus`, `StopIdleProfileAsync` and `RecoverDisconnectedProfileAsync`. Recovery waits for owned process exit before new admission. Read native state before retrying an operation with an uncertain outcome. |
+
+| Direction and methods | Scope and correlation |
+| --- | --- |
+| Frontend `initialize`, `initialized` | One Desktop handshake and independent verified native handshakes. The client can suppress stream notifications, while the pool still receives terminal lifecycle events. |
+| `thread/list`, project and shared-resource reads | One native history query in the common workspace. Native cursors and ordering are preserved. Live status is overlaid only from the verified owner. |
+| `thread/start`; thread lifecycle, history and archive | New allocation uses the default or explicit profile at ingress. Continuing and mutating calls resolve the saved owner, credential generation and route. |
+| `turn/start`, `turn/steer`, `turn/interrupt`, queue, goal and inline review | A writer lease pins the worker generation and revision. Steering and interrupts must name the active native turn. Queue and goal work holds the lease through native reconciliation. |
+| `model/list`, account, limits and config reads | Owner context or global default. Model cursors belong to the originating worker and generation. Credential fields are excluded from the renderer's config view. |
+| Thread, turn, item and usage notifications | Ordered on the owning worker's link and forwarded only with a verified thread binding and matching lifecycle. |
+| Native approvals, user input, MCP elicitation and dynamic tool calls | Frontend IDs are unique to the connection. Native IDs and the originating worker are preserved for replies and resolved events. Authorization refresh and unsupported attestation fail closed. |
+| Config writes, auth changes, remote control, unknown methods and unbound mutations | Refused by the versioned allowlist. Scoped canonical profile edits use the revision watcher; Desktop's global defaults write is outside this contract. |
 
 ## Runtime discovery
 

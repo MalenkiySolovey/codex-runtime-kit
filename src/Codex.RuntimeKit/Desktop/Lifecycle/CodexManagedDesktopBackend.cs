@@ -16,13 +16,13 @@ using Microsoft.Extensions.Logging;
 
 namespace Codex.RuntimeKit.Desktop.Lifecycle;
 
-/// <summary>Hosts a managed Desktop's single bound App Server against the common native workspace.</summary>
+/// <summary>Hosts the App Server transport for one owned Desktop against the common native workspace.</summary>
 public sealed class CodexManagedDesktopBackend : IAsyncDisposable
 {
     private readonly CodexDesktopInstallation _installation;
     private readonly CodexManagedWorkspace _workspace;
     private readonly CodexThreadBindings _bindings;
-    private readonly CodexProfileRevisionStore _store;
+    private readonly CodexProfileRevisionStore? _store;
     private readonly string _project;
     private readonly string _workerDirectory;
     private readonly IAppServerProcessLifecycleObserver? _observer;
@@ -32,6 +32,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     private readonly WindowsCodexDesktopListenerOwnerResolver _identity = new();
     private readonly CancellationTokenSource _stopping = new();
     private readonly WebApplication _server;
+    private FileStream? _workspaceLease;
     private Worker? _worker;
     private Process? _desktop;
     private DateTimeOffset? _desktopStarted;
@@ -40,8 +41,9 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     private int _authorizationRejected;
 
     private CodexManagedDesktopBackend(CodexDesktopInstallation installation, CodexManagedWorkspace workspace,
-        CodexProfileRevisionStore store, string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer,
-        Func<CodexProfileRevision, ICodexAppServerRequests, CancellationToken, Task>? bindAuthorization)
+        CodexProfileRevisionStore? store, string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer,
+        Func<CodexProfileRevision, ICodexAppServerRequests, CancellationToken, Task>? bindAuthorization,
+        CodexAppServerMultiplexer? multiplexer = null)
     {
         _installation = installation;
         _workspace = workspace;
@@ -51,6 +53,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         _workerDirectory = workerDirectory;
         _observer = observer;
         _bindAuthorization = bindAuthorization;
+        Multiplexer = multiplexer;
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
         builder.Configuration.Sources.Clear();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
@@ -61,19 +64,41 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     }
 
     public static bool Supports(CodexDesktopInstallation? installation) =>
-        OperatingSystem.IsWindows() && installation?.Version == new Version(26, 1120, 6357, 0);
+        OperatingSystem.IsWindows() && installation?.Version == Version.Parse(CodexMultiplexerProtocol.DesktopVersion);
 
     public Uri DesktopEndpoint =>
         new UriBuilder(_server.Urls.Single()) { Scheme = "ws", Path = _path }.Uri;
 
     public CodexProfileRevisionCoordinator? Revisions { get; set; }
+    public CodexAppServerMultiplexer? Multiplexer { get; }
     public bool IsBoundAuthorizationRejected => Volatile.Read(ref _authorizationRejected) != 0;
 
     public event EventHandler? NativeIdleBoundary;
 
     public Task WaitForDesktopAsync(CancellationToken cancellationToken = default) =>
-        (Volatile.Read(ref _worker)?.DesktopReady.Task ?? Task.FromException(
+        Multiplexer?.WaitForDesktopAsync(cancellationToken) ?? (Volatile.Read(ref _worker)?.DesktopReady.Task ?? Task.FromException(
             new InvalidOperationException("There is no verified App Server for this Desktop."))).WaitAsync(cancellationToken);
+
+    public static async Task<CodexManagedDesktopBackend> StartMultiplexerAsync(CodexDesktopInstallation installation,
+        CodexManagedWorkspace workspace, CodexProfileRevisionStore store, IEnumerable<CodexMultiplexerProfile> profiles,
+        Guid defaultProfileId, string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer = null,
+        CancellationToken cancellationToken = default)
+    {
+        var multiplexer = new CodexAppServerMultiplexer(installation, workspace, store, profiles,
+            defaultProfileId, project, workerDirectory, observer);
+        var backend = new CodexManagedDesktopBackend(installation, workspace, null, project, workerDirectory, observer, null, multiplexer);
+        try
+        {
+            await multiplexer.PrewarmDefaultProcessAsync(cancellationToken).ConfigureAwait(false);
+            await backend._server.StartAsync(cancellationToken).ConfigureAwait(false);
+            return backend;
+        }
+        catch
+        {
+            await backend.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
 
     public static Task<CodexManagedDesktopBackend> StartAsync(CodexDesktopInstallation installation,
         CodexManagedWorkspace workspace, CodexProfileRevisionStore store, CodexProfileRevision initial,
@@ -101,6 +126,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         var backend = new CodexManagedDesktopBackend(installation, workspace, store, project, workerDirectory, observer, bindAuthorization);
         try
         {
+            backend._workspaceLease = workspace.AcquireManagedBackendLease(exclusive: false);
             backend._worker = await backend.StartWorkerAsync(initial, cancellationToken).ConfigureAwait(false);
             await backend._server.StartAsync(cancellationToken).ConfigureAwait(false);
             return backend;
@@ -148,7 +174,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             using var freeze = await old.Admission.TryAcquireReplacementAsync(
                 async token =>
                 {
-                    using var control = await OpenControlAsync(old.Native, token).ConfigureAwait(false);
+                    using var control = await CodexVerifiedNativeWorker.OpenControlAsync(old.Native, token).ConfigureAwait(false);
                     return await CodexNativeWorkerIdleProbe.ProbeAsync(control, _bindings, applied.ProfileId, token,
                         _bindAuthorization is null ? null : _workspace).ConfigureAwait(false);
                 }, cancellationToken).ConfigureAwait(false);
@@ -252,27 +278,12 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     private async Task<Worker> StartWorkerAsync(CodexProfileRevision revision, CancellationToken cancellationToken)
     {
         var executable = Path.Combine(Path.GetDirectoryName(_installation.ExecutablePath)!, "resources", "codex.exe");
-        using (var source = File.OpenRead(executable))
-        {
-            if (Convert.ToHexStringLower(SHA256.HashData(source)) != revision.RuntimeIdentity)
-                throw new InvalidDataException("The installed Codex runtime no longer matches the profile revision.");
-        }
-
-        var options = _workspace.PrepareWorker(executable, _project, _workerDirectory, _store, revision) with
-        {
-            ProcessLifecycleObserver = _observer,
-            ProcessStartTimeout = TimeSpan.FromSeconds(45),
-        };
-        using var startup = await _workspace.AcquireStartupLeaseAsync(cancellationToken).ConfigureAwait(false);
-        var native = await CodexNativeWebSocket.StartAsync(options, cancellationToken).ConfigureAwait(false);
+        var store = _store ?? throw new InvalidOperationException("The single-profile store is unavailable.");
+        var native = await CodexVerifiedNativeWorker.StartAsync(executable, _workspace, store, revision, _project,
+            _workerDirectory, _observer, _bindAuthorization, cancellationToken).ConfigureAwait(false);
         try
         {
-            using var control = await OpenControlAsync(native, cancellationToken).ConfigureAwait(false);
-            if (_bindAuthorization is not null)
-                await _bindAuthorization(revision, control, cancellationToken).ConfigureAwait(false);
-            if (!await CodexNativeProfileRefresh.VerifyWorkerAsync(control, _store, revision, _project, cancellationToken).ConfigureAwait(false))
-                throw new InvalidDataException("The owned App Server did not confirm the connection's effective settings and model view.");
-            var configuration = _store.ReadEffectiveConfiguration(revision);
+            var configuration = store.ReadEffectiveConfiguration(revision);
             var model = CodexProfileConfiguration.ReadModelSettings(configuration).Model;
             var provider = CodexProfileConfiguration.ReadProvider(configuration);
             return new(native, new(_bindings, revision, provider, model, Guid.NewGuid()), revision, model);
@@ -280,21 +291,6 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         catch
         {
             await native.DisposeAsync().ConfigureAwait(false);
-            throw;
-        }
-    }
-
-    private static async Task<CodexNativeWebSocketRequests> OpenControlAsync(CodexNativeWebSocket native, CancellationToken cancellationToken)
-    {
-        var control = new CodexNativeWebSocketRequests(await native.ConnectAsync(cancellationToken).ConfigureAwait(false));
-        try
-        {
-            await control.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            return control;
-        }
-        catch
-        {
-            control.Dispose();
             throw;
         }
     }
@@ -317,6 +313,12 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         Connection? connection = null;
         try
         {
+            if (Multiplexer is { } multiplexer)
+            {
+                using var socket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
+                await multiplexer.RunDesktopAsync(socket, context.RequestAborted).ConfigureAwait(false);
+                return;
+            }
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, _stopping.Token);
             // A reconnect from the owned Desktop can arrive while the successor is binding its account.
             // Let it wait for the verified worker before responding to the upgrade.
@@ -522,6 +524,8 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         {
             CancelConnections();
             if (_worker is { } worker) await worker.DisposeAsync().ConfigureAwait(false);
+            if (Multiplexer is { } multiplexer) await multiplexer.DisposeAsync().ConfigureAwait(false);
+            _workspaceLease?.Dispose();
         }
         finally
         {

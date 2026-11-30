@@ -7,7 +7,7 @@ namespace Codex.RuntimeKit.Desktop.Lifecycle;
 
 /// <summary>Admits one profile's native threads on an owned Desktop connection.</summary>
 internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, CodexProfileRevision revision,
-    string providerId, string? defaultModel, Guid workerId) : IDisposable
+    string providerId, string? defaultModel, Guid workerId, bool multiplexed = false) : IDisposable
 {
     private const string ConfiguredEffort = "model_reasoning_effort";
 
@@ -36,7 +36,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         var method = name.GetString();
         if (method is null || ProtectedMethods.Contains(method) ||
             method.StartsWith("account/login/", StringComparison.Ordinal) ||
-            method.StartsWith("threadSection/", StringComparison.Ordinal))
+            method.StartsWith("threadSection/", StringComparison.Ordinal) && !(multiplexed && method == "threadSection/list"))
         {
             return false;
         }
@@ -45,7 +45,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("modelProvider", out var provider) &&
             provider.ValueKind != JsonValueKind.Null && !provider.ValueEquals(providerId)) return false;
         var thread = ReadId(parameters, "threadId");
-        if (thread is { } scoped && !Owns(scoped)) return false;
+        if (thread is { } scoped && !Owns(scoped) && !(multiplexed && method == "thread/read" && bindings.Find(scoped) is null))
+            return false;
         if ((method.StartsWith("thread/", StringComparison.Ordinal) || method.StartsWith("turn/", StringComparison.Ordinal) ||
             method == "review/start") && method is not ("thread/start" or "thread/list" or "thread/loaded/list") &&
             thread is null)
@@ -67,7 +68,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         {
             var key = (connection, id.GetRawText());
             if (_disposed || _requests.ContainsKey(key)) return false;
-            if (method is "turn/start" or "review/start" or "thread/compact/start" or "thread/shellCommand")
+            if (!multiplexed && method is ("turn/start" or "review/start" or "thread/compact/start" or "thread/shellCommand"))
             {
                 if (thread is not { } turnThread || _turns.ContainsKey(turnThread)) return false;
                 try
@@ -158,7 +159,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 return payload;
             if (!frame.TryGetProperty("result", out var result))
             {
-                if (request.Thread is { } failed && request.Method is
+                if (!multiplexed && request.Thread is { } failed && request.Method is
                     ("turn/start" or "review/start" or "thread/compact/start" or "thread/shellCommand"))
                     ReleaseTurn(failed);
                 return payload;
@@ -184,7 +185,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 RecordSelection(resumed, ConfirmThreadSelection(request.Selection, result));
                 setSubscription?.Invoke(resumed, true);
             }
-            else if (request.Method is "thread/list" or "thread/loaded/list")
+            else if (!multiplexed && request.Method is ("thread/list" or "thread/loaded/list"))
             {
                 var response = JsonNode.Parse(payload.Span)!;
                 var entries = response["result"]!["data"]!.AsArray();
@@ -227,6 +228,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         lock (_sync)
         {
             var previous = _selections.GetValueOrDefault(thread);
+            if (multiplexed && _selections.Count >= 512 && !_selections.ContainsKey(thread))
+                _selections.Remove(_selections.Keys.First());
             _selections[thread] = new(selection.Model ?? previous.Model, selection.Effort ?? previous.Effort);
         }
     }
@@ -308,7 +311,11 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         try
         {
             var canonical = bindings.Workspace.ResolveRolloutPath(nativePath);
-            if (File.Exists(canonical)) _nativeRollouts.Add(threadId, canonical);
+            if (File.Exists(canonical))
+            {
+                if (multiplexed && _nativeRollouts.Count >= 512) _nativeRollouts.Remove(_nativeRollouts.Keys.First());
+                _nativeRollouts.Add(threadId, canonical);
+            }
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException) { }
     }
