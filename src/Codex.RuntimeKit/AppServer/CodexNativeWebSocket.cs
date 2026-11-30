@@ -54,6 +54,8 @@ internal sealed class CodexNativeWebSocket : IAsyncDisposable
         start.ArgumentList.Add(CodexProfileRevisionStore.Hash(Encoding.UTF8.GetBytes(token)));
         start.Environment.Remove("CODEX_SWITCHBOARD_API_KEY");
         start.Environment.Remove("OPENAI_BASE_URL");
+        // The native client derives its origin from the new session, including during initialize.
+        start.Environment.Remove("CODEX_INTERNAL_ORIGINATOR_OVERRIDE");
         start.Environment.Remove("CODEX_SQLITE_HOME");
         if (options.SqliteHome is { } sqliteHome) start.Environment["CODEX_SQLITE_HOME"] = sqliteHome;
 

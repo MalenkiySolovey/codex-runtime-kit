@@ -29,7 +29,7 @@ public sealed class CodexDesktopDebugTransport
             throw new InvalidOperationException("The verified CDP endpoint is invalid.");
         }
 
-        using var handler = new SocketsHttpHandler { AllowAutoRedirect = false };
+        using var handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false };
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(3) };
         using var response = await client.GetAsync(
             new Uri(endpoint.BaseAddress, "json/list"),
@@ -101,6 +101,7 @@ public sealed class CodexDesktopDebugTransport
         }
 
         var socket = new ClientWebSocket();
+        socket.Options.Proxy = null;
         socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
         using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         connectTimeout.CancelAfter(TimeSpan.FromSeconds(3));

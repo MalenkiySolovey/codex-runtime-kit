@@ -56,6 +56,7 @@ public static class CodexProcessLauncher
         if (options.ManagedBackend is { } backend)
         {
             if (desktopInstallation is null) throw new ArgumentException("A managed Desktop backend requires a Desktop launch.", nameof(options));
+            startInfo.Environment.Remove("CODEX_APP_SERVER_FORCE_CLI");
             startInfo.Environment["CODEX_APP_SERVER_WS_URL"] = backend.DesktopEndpoint.AbsoluteUri;
         }
 

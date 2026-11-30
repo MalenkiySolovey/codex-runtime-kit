@@ -102,7 +102,7 @@ On the qualified Windows build, the adapter keeps the existing ChatGPT Desktop c
 
 Shared installed plugins, skills and rules use the native workspace. The supported native MCP OAuth store uses the Windows keyring or a file under `CODEX_HOME`. The managed adapter selects the workspace-local file mode to avoid reading the unmanaged keyring, requires the credential file to be absent, and rejects OAuth sign-in on that shared path. MCP OAuth requires a private credential scope.
 
-`CodexDesktopProfileFolderAttachment` adds an action in the verified Codex header on Windows build `26.1120.6357.0`. The host supplies the actual bound profile. The renderer signals the folder action, and the host validates and opens the canonical directory.
+`CodexDesktopProfileFolderAttachment` adds an action in the verified Codex header on Windows build `26.1120.6357.0`. The debug transport connects directly to the verified loopback listener. The host supplies the actual bound profile. The renderer signals the folder action, and the host validates and opens the canonical directory.
 
 ## Runtime discovery
 
