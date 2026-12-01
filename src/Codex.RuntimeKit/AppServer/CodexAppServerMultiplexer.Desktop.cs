@@ -18,16 +18,21 @@ public sealed partial class CodexAppServerMultiplexer
         finally
         {
             Interlocked.CompareExchange(ref _desktop, null, desktop);
-            lock (_selection) _desktopThread = null;
+            SetDesktopThread(null);
         }
     }
 
     private async Task<JsonElement> InitializeDesktopAsync(JsonElement parameters, CancellationToken cancellationToken)
     {
-        var entry = GetProfile(DefaultProfileId);
+        var profile = DefaultProfileId;
+        if (profile == Guid.Empty)
+            return await InitializeWorkspaceReaderAsync(parameters, cancellationToken).ConfigureAwait(false);
+        var entry = GetProfile(profile);
         await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            RequireEnabled(entry.Id);
+            await entry.PrepareAsync(cancellationToken).ConfigureAwait(false);
             using var revision = await entry.Revisions.AcquireExecutionAsync(cancellationToken).ConfigureAwait(false);
             var preexisting = entry.Worker is not null;
             var worker = await GetWorkerAsync(entry, cancellationToken).ConfigureAwait(false);

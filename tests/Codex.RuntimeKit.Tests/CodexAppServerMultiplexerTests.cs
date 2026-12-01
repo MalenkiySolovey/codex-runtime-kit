@@ -14,6 +14,53 @@ namespace Codex.RuntimeKit.Tests;
 
 public sealed class CodexAppServerMultiplexerTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DirectoryWithThreeHundredConnectionsStartsOnlyDemandedWorkers(bool allEnabled)
+    {
+        await using var fixture = new Fixture(298, allEnabled);
+        var initial = fixture.Router.ReadAdmission();
+        Assert.Equal(300, initial.Profiles.Count);
+        Assert.Equal(allEnabled ? 300 : 151, fixture.Router.ListProfiles().Count);
+        Assert.Empty(fixture.Prepared);
+        Assert.Empty(fixture.Processes);
+
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var a = await desktop.StartThreadAsync();
+        var connection = Assert.IsType<Guid>(fixture.Router.GetDesktopStatus().ConnectionId);
+        fixture.Router.SetDesktopComposer(connection, initial.Revision, null, fixture.B);
+        var b = await desktop.StartThreadAsync();
+        Assert.Equal(fixture.B, fixture.Router.FindThreadOwner(b)?.ProfileId);
+        await desktop.CallAsync("turn/start", new { threadId = a });
+        await desktop.CallAsync("turn/start", new { threadId = b });
+        Assert.Equal(2, fixture.Router.GetWorkers().Count(worker => worker.ActiveExecutions == 1));
+        Assert.Equal(2, fixture.Prepared.Count);
+
+        var disabled = fixture.Registrations.Select(entry => entry with { Enabled = false }).ToArray();
+        Guid? persisted = fixture.A;
+        var changed = await fixture.Router.UpdateAdmissionAsync(initial.Revision, disabled, id => persisted = id, fixture.Token);
+        Assert.Null(persisted);
+        Assert.Null(changed.DefaultProfileId);
+        Assert.Empty(fixture.Router.ListProfiles());
+        Assert.Equal(CodexMultiplexerAvailability.Draining, changed.Profiles[fixture.A]);
+        Assert.Equal(CodexMultiplexerAvailability.Draining, changed.Profiles[fixture.B]);
+        Assert.Null(await desktop.TryCallAsync("thread/start", new { }));
+        Assert.Null(await desktop.TryCallAsync("thread/goal/set", new { threadId = b }));
+        Assert.Throws<CodexMultiplexerException>(() => fixture.Router.SetDefaultProfile(fixture.A));
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() =>
+            fixture.Router.UpdateAdmissionAsync(initial.Revision, fixture.Registrations, cancellationToken: fixture.Token));
+
+        var reenabled = await fixture.Router.UpdateAdmissionAsync(changed.Revision, fixture.Registrations,
+            cancellationToken: fixture.Token);
+        Assert.Null(reenabled.DefaultProfileId);
+        Assert.Equal(CodexMultiplexerAvailability.Enabled, reenabled.Profiles[fixture.B]);
+        fixture.Router.SetDefaultProfile(fixture.B, reenabled.Revision, null);
+        Assert.Equal(fixture.B, fixture.Router.DefaultProfileId);
+        Assert.Equal(2, fixture.Processes.Count);
+        Assert.Equal(2, fixture.Prepared.Count);
+    }
+
     [Fact]
     public async Task DefaultChangesKeepExecutionAndCollidingApprovalsWithTheirOriginalWorkers()
     {
@@ -187,24 +234,31 @@ public sealed class CodexAppServerMultiplexerTests
         public Guid B { get; } = Guid.NewGuid();
         public ConcurrentDictionary<Guid, Guid> Threads { get; } = [];
         public ConcurrentDictionary<Guid, NativeFixture> Processes { get; } = [];
+        public ConcurrentDictionary<Guid, int> Prepared { get; } = [];
+        public CodexMultiplexerRegistration[] Registrations { get; }
         public CancellationToken Token => _stop.Token;
         public CodexAppServerMultiplexer Router { get; }
         private Task? _front;
 
-        public Fixture()
+        public Fixture(int extraProfiles = 0, bool allEnabled = true)
         {
             var store = new CodexProfileRevisionStore(Path.Combine(_directory.Path, "revisions"),
                 Path.Combine(_directory.Path, "catalogs"), new TestConfigFileSystem());
             CodexMultiplexerProfile Profile(Guid id)
             {
+                Prepared.AddOrUpdate(id, 1, (_, count) => count + 1);
                 var files = new CodexProfileFiles(Path.Combine(_directory.Path, "profiles"), id, false);
                 files.EnsureConfiguration();
                 var initial = store.Prepare(files, new(null), id, CodexProfileRevisionStore.Hash("credential"u8),
                     CodexProfileRevisionStore.Hash("route"u8), CodexProfileRevisionStore.Hash("runtime"u8));
                 return new(initial, () => initial);
             }
+            CodexMultiplexerRegistration Register(Guid id, bool enabled) =>
+                new(id, enabled, _ => Task.FromResult(Profile(id)));
+            Registrations = [Register(A, true), Register(B, true), .. Enumerable.Range(0, extraProfiles)
+                .Select(index => Register(Guid.NewGuid(), allEnabled || index % 2 == 0))];
             Router = new(new CodexManagedWorkspace(Path.Combine(_directory.Path, "native")), store,
-                [Profile(A), Profile(B)], A, _directory.Path, Path.Combine(_directory.Path, "private"),
+                Registrations, A, _directory.Path, Path.Combine(_directory.Path, "private"),
                 (profile, _, _, _) => Task.FromResult<ICodexMultiplexerProcess>(Processes.GetOrAdd(profile.ProfileId,
                     id => new NativeFixture(id, Threads))), workerCapacity: 2);
         }

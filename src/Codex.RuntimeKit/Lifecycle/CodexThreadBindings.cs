@@ -66,6 +66,11 @@ public sealed class CodexManagedWorkspace
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(revision);
+        return PrepareWorker(executable, project, workerDirectory, store.ReadEffectiveConfiguration(revision));
+    }
+
+    internal AppServerClientOptions PrepareWorker(string executable, string project, string workerDirectory, string configuration)
+    {
         CodexProfileFiles.ValidateLocalPath(workerDirectory);
         var relative = Path.GetRelativePath(RootDirectory, workerDirectory);
         var upward = ".." + Path.DirectorySeparatorChar;
@@ -101,7 +106,7 @@ public sealed class CodexManagedWorkspace
             WorkingDirectory = project,
             TemporaryDirectory = temporary,
             ExecutableArgumentPrefix = CodexProfileConfiguration.CreateWorkspaceStartupArguments(
-                store.ReadEffectiveConfiguration(revision), SqliteHome, logDirectory),
+                configuration, SqliteHome, logDirectory),
         };
     }
 

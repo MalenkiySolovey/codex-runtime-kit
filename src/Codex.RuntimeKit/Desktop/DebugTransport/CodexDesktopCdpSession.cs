@@ -88,6 +88,11 @@ public sealed class CodexDesktopDebugTransport
         CodexDesktopDebugEndpoint endpoint, IReadOnlyList<CodexDesktopRendererTarget> targets,
         CancellationToken cancellationToken) => AttachRendererAsync(endpoint, targets, true, cancellationToken);
 
+    /// <summary>Attaches to the owned local editor, including the Work surface with its native toolbar.</summary>
+    public Task<CodexDesktopRendererAttachResult> AttachToManagedEditorAsync(
+        CodexDesktopDebugEndpoint endpoint, IReadOnlyList<CodexDesktopRendererTarget> targets,
+        CancellationToken cancellationToken = default) => AttachRendererAsync(endpoint, targets, true, cancellationToken);
+
     private async Task<CodexDesktopRendererAttachResult> AttachRendererAsync(CodexDesktopDebugEndpoint endpoint,
         IReadOnlyList<CodexDesktopRendererTarget> targets, bool requireProfileFolderToolbar, CancellationToken cancellationToken)
     {

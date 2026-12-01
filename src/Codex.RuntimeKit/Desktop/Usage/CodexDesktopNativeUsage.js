@@ -81,6 +81,18 @@
         if (style.display.endsWith("flex") && style.flexDirection === "column") return { anchor, button, vertical: true };
       }
     }
+    // Work uses a profile footer outside the Codex navigation rail.
+    const workEditors = [...document.querySelectorAll("main [data-codex-composer]")].filter(isVisible);
+    if (workEditors.length !== 1) return null;
+    const profileButtons = [...document.querySelectorAll("button[aria-label][data-state]")]
+      .filter(button => isVisible(button) && !button.closest("main") && isProfileButton(button));
+    if (profileButtons.length !== 1) return null;
+    const button = profileButtons[0];
+    for (let anchor = button; anchor.parentElement && !anchor.parentElement.contains(workEditors[0]); anchor = anchor.parentElement) {
+      const style = getComputedStyle(anchor.parentElement);
+      if (style.display.endsWith("flex") && style.flexDirection === "column")
+        return { anchor, button, vertical: true };
+    }
     return null;
   };
 

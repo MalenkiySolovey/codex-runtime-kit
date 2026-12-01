@@ -22,7 +22,8 @@ public static class CodexNativeWorkerIdleProbe
         ProbeAsync(worker, bindings, profileId, cancellationToken, durableWorkspace: null);
 
     internal static async Task<CodexNativeWorkerReadiness> ProbeAsync(ICodexAppServerRequests worker,
-        CodexThreadBindings bindings, Guid profileId, CancellationToken cancellationToken, CodexManagedWorkspace? durableWorkspace)
+        CodexThreadBindings bindings, Guid profileId, CancellationToken cancellationToken, CodexManagedWorkspace? durableWorkspace,
+        bool verifyGoals = false)
     {
         ArgumentNullException.ThrowIfNull(worker);
         ArgumentNullException.ThrowIfNull(bindings);
@@ -61,6 +62,20 @@ public static class CodexNativeWorkerIdleProbe
                     {
                         return CodexNativeWorkerReadiness.Busy;
                     }
+
+                    if (verifyGoals)
+                    {
+                        var result = await worker.RequestAsync("thread/goal/get", new { threadId },
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                        var goal = result.GetProperty("goal");
+                        if (goal.ValueKind == JsonValueKind.Null) continue;
+                        if (!goal.TryGetProperty("threadId", out var goalThread) || goalThread.GetGuid() != threadId)
+                            return CodexNativeWorkerReadiness.Unverified;
+                        var goalStatus = goal.GetProperty("status").GetString();
+                        if (goalStatus == "active") return CodexNativeWorkerReadiness.Busy;
+                        if (goalStatus is not ("paused" or "blocked" or "usageLimited" or "budgetLimited" or "complete"))
+                            return CodexNativeWorkerReadiness.Unverified;
+                    }
                 }
 
                 cursor = loaded.TryGetProperty("nextCursor", out var next) ? next.GetString() : null;
@@ -68,6 +83,10 @@ public static class CodexNativeWorkerIdleProbe
                     return CodexNativeWorkerReadiness.Unverified;
             }
             while (cursor is not null);
+        }
+        catch (CodexAppServerRpcException exception) when (verifyGoals && exception.Message == "goals feature is disabled")
+        {
+            return await ProbeAsync(worker, bindings, profileId, cancellationToken, durableWorkspace).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or
             InvalidOperationException or FormatException or KeyNotFoundException or JsonException or TimeoutException or CodexAppServerProtocolException)

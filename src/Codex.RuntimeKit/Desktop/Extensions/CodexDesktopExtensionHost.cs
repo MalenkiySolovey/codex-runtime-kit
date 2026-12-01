@@ -26,6 +26,7 @@ public sealed record CodexDesktopExtensionPackage(
     public bool RestorePayloadOnReload { get; init; } = true;
 
     internal bool RequiresProfileFolderToolbar { get; init; }
+    internal bool ProvidesInteraction { get; init; }
 }
 
 public enum CodexDesktopExtensionResultState
@@ -325,7 +326,7 @@ public sealed class CodexDesktopExtensionHost
     {
         var id = JsonSerializer.Serialize(package.Id);
         var version = JsonSerializer.Serialize(package.Version.ToString());
-        return $"(() => {{ if (location.href !== 'app://-/index.html') return false; const g = window.__CODEX_RUNTIME_KIT_EXTENSIONS__ ||= Object.create(null); const id = {id}; delete (window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__ ||= Object.create(null))[id]; const version = {version}; const prior = g[id]; if (prior?.version === version) return true; prior?.cleanup?.(); const instance = ({package.JavaScript}); const cleanup = typeof instance === 'function' ? instance : instance?.cleanup; if (typeof cleanup !== 'function') return false; g[id] = {{ version, cleanup, update: typeof instance?.update === 'function' ? instance.update : null }}; return true; }})()";
+        return $"(() => {{ if (location.href !== 'app://-/index.html') return false; const g = window.__CODEX_RUNTIME_KIT_EXTENSIONS__ ||= Object.create(null); const id = {id}; delete (window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__ ||= Object.create(null))[id]; const version = {version}; const prior = g[id]; if (prior?.version === version) return true; prior?.cleanup?.(); const instance = ({package.JavaScript}); const cleanup = typeof instance === 'function' ? instance : instance?.cleanup; if (typeof cleanup !== 'function') return false; {ExtensionRecord(package)} return true; }})()";
     }
 
     private static string CreateDocumentScript(CodexDesktopExtensionPackage package, string? initialPayloadJson)
@@ -363,7 +364,7 @@ public sealed class CodexDesktopExtensionHost
                 const instance = ({{package.JavaScript}});
                 const cleanup = typeof instance === 'function' ? instance : instance?.cleanup;
                 if (typeof cleanup !== 'function') return;
-                g[id] = { version, cleanup, update: typeof instance?.update === 'function' ? instance.update : null };
+                {{ExtensionRecord(package)}}
                 if (initialPayload !== null) g[id].update?.(initialPayload);
               };
               if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, { once: true });
@@ -371,6 +372,10 @@ public sealed class CodexDesktopExtensionHost
             })()
             """;
     }
+
+    private static string ExtensionRecord(CodexDesktopExtensionPackage package) =>
+        "g[id] = { version, cleanup, update: typeof instance?.update === 'function' ? instance.update : null };" +
+        (package.ProvidesInteraction ? " if (typeof instance?.consume === 'function') g[id].consume = instance.consume;" : string.Empty);
 
     private static string CreateRemoveExpression(string extensionId) =>
         $"(() => {{ if (location.href !== 'app://-/index.html') return false; const g = window.__CODEX_RUNTIME_KIT_EXTENSIONS__; const id = {JsonSerializer.Serialize(extensionId)}; (window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__ ||= Object.create(null))[id] = true; const value = g?.[id]; if (!value) return false; try {{ value.cleanup?.(); }} finally {{ delete g[id]; }} return true; }})()";

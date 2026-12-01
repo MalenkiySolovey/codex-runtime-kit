@@ -79,9 +79,16 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         Multiplexer?.WaitForDesktopAsync(cancellationToken) ?? (Volatile.Read(ref _worker)?.DesktopReady.Task ?? Task.FromException(
             new InvalidOperationException("There is no verified App Server for this Desktop."))).WaitAsync(cancellationToken);
 
-    public static async Task<CodexManagedDesktopBackend> StartMultiplexerAsync(CodexDesktopInstallation installation,
+    public static Task<CodexManagedDesktopBackend> StartMultiplexerAsync(CodexDesktopInstallation installation,
         CodexManagedWorkspace workspace, CodexProfileRevisionStore store, IEnumerable<CodexMultiplexerProfile> profiles,
         Guid defaultProfileId, string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer = null,
+        CancellationToken cancellationToken = default) =>
+        StartMultiplexerAsync(installation, workspace, store, profiles.Select(CodexMultiplexerRegistration.FromPrepared),
+            defaultProfileId, project, workerDirectory, observer, cancellationToken);
+
+    public static async Task<CodexManagedDesktopBackend> StartMultiplexerAsync(CodexDesktopInstallation installation,
+        CodexManagedWorkspace workspace, CodexProfileRevisionStore store, IEnumerable<CodexMultiplexerRegistration> profiles,
+        Guid? defaultProfileId, string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer = null,
         CancellationToken cancellationToken = default)
     {
         var multiplexer = new CodexAppServerMultiplexer(installation, workspace, store, profiles,

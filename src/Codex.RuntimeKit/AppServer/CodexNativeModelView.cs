@@ -21,7 +21,11 @@ public static class CodexNativeModelView
         ICodexAppServerRequests worker,
         string? providerId,
         bool includeHidden,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        await ReadAsync(worker, providerId, includeHidden, cancellationToken, maximumPages: 128).ConfigureAwait(false);
+
+    internal static async Task<IReadOnlyList<CodexNativeModel>> ReadAsync(
+        ICodexAppServerRequests worker, string? providerId, bool includeHidden, CancellationToken cancellationToken, int maximumPages)
     {
         ArgumentNullException.ThrowIfNull(worker);
         var models = new List<CodexNativeModel>();
@@ -45,7 +49,7 @@ public static class CodexNativeModelView
             }
 
             cursor = ReadString(result, "nextCursor");
-            if (cursor is not null && (!visited.Add(cursor) || visited.Count > 128))
+            if (cursor is not null && (!visited.Add(cursor) || visited.Count >= maximumPages))
             {
                 throw new InvalidDataException("The Codex worker returned invalid model/list pagination.");
             }

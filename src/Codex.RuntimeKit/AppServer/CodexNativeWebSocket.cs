@@ -231,6 +231,9 @@ internal sealed class CodexNativeWebSocketRequests(WebSocket socket, bool leaveO
                 !responseId.TryGetInt32(out var number) || number != id)
                 continue;
             if (data.TryGetProperty("result", out var result)) return result.Clone();
+            if (method == "thread/goal/get" &&
+                CodexMultiplexerProtocol.ReadString(CodexMultiplexerProtocol.Property(data, "error"), "message") == "goals feature is disabled")
+                throw new CodexAppServerRpcException("goals feature is disabled", null, null);
             throw new IOException("The native worker could not confirm the requested operation.");
         }
 

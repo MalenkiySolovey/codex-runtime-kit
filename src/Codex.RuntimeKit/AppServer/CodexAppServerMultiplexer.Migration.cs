@@ -12,6 +12,22 @@ public sealed record CodexThreadMigrationProposal(Guid ThreadId, Guid SourceProf
 
 public sealed partial class CodexAppServerMultiplexer
 {
+    public Task<CodexThreadBinding> ReplaceIdleThreadConnectionAsync(Guid threadId, Guid targetProfileId, long admissionRevision,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_selection)
+        {
+            VerifyMembershipRevision(admissionRevision);
+            RequireEnabled(targetProfileId);
+        }
+        var binding = _bindings.Find(threadId) ?? throw new CodexMultiplexerException("The selected chat has no verified owner.");
+        if (binding.ProfileId == targetProfileId) return Task.FromResult(binding);
+        if (GetExecution(threadId) is not null)
+            throw new CodexMultiplexerException("Stop this chat and wait for its current work to finish.");
+        throw new CodexMultiplexerException("The installed App Server does not yet have a verified replacement path for this chat.");
+    }
+
     public Task<CodexThreadMigrationProposal> ProposeMigrationAsync(Guid threadId, Guid targetProfileId,
         CancellationToken cancellationToken = default) =>
         WithMigrationBoundaryAsync(threadId, targetProfileId,
@@ -90,8 +106,12 @@ public sealed partial class CodexAppServerMultiplexer
         CancellationToken cancellationToken)
     {
         _workspace.ValidateCredentialStorage();
+        RequireEnabled(source.Id);
+        RequireEnabled(target.Id);
         if (source.Worker?.HasThreadWork(threadId) == true)
             throw new CodexMultiplexerException("The source thread has active, queued, pending, or unconfirmed work.");
+        await source.PrepareAsync(cancellationToken).ConfigureAwait(false);
+        await target.PrepareAsync(cancellationToken).ConfigureAwait(false);
         using var sourceRevision = await source.Revisions.AcquireExecutionAsync(cancellationToken).ConfigureAwait(false);
         using var targetRevision = await target.Revisions.AcquireExecutionAsync(cancellationToken).ConfigureAwait(false);
         _bindings.Resolve(threadId, sourceRevision.Revision);
@@ -138,12 +158,18 @@ public sealed partial class CodexAppServerMultiplexer
     }
 
     private static async Task<bool> HasNoGoalAsync(Worker worker, Guid thread, CancellationToken cancellationToken)
+        => await IsGoalIdleAsync(worker, thread, cancellationToken, allowStoredGoals: false).ConfigureAwait(false);
+
+    private static async Task<bool> IsGoalIdleAsync(Worker worker, Guid thread, CancellationToken cancellationToken,
+        bool allowStoredGoals = true)
     {
         var pending = await worker.SendRequestAsync("thread/goal/get", new JsonObject { ["threadId"] = thread.ToString("D") },
             thread, CodexRpcScope.Thread, null, cancellationToken).ConfigureAwait(false);
         var response = await AwaitResponseAsync(pending, cancellationToken).ConfigureAwait(false);
         var goal = Property(Property(response, "result"), "goal");
         return goal.ValueKind == JsonValueKind.Null || ReadString(goal, "status") == "complete" ||
+            (allowStoredGoals && ReadGuid(goal, "threadId") == thread &&
+                ReadString(goal, "status") is "paused" or "blocked" or "usageLimited" or "budgetLimited") ||
             ReadString(Property(response, "error"), "message") == "goals feature is disabled";
     }
 
