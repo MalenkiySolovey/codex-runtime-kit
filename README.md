@@ -4,7 +4,7 @@
 
 - Target framework: `net10.0`
 - Package ID: `Codex.RuntimeKit`
-- Package version: `0.1.0-preview.16`
+- Package version: `0.1.0-preview.17`
 - Dependencies: Esprima 3.0.6 and Tomlyn 2.10.1
 
 The library owns runtime discovery, the app-server transport, and Desktop app control. The host keeps account selection, credential storage, routing policy, application settings, UI, and application process registries.
@@ -129,6 +129,7 @@ The pool holds one managed backend lease on the workspace. Native workers use th
 | `thread/start`; thread lifecycle, history and archive | New allocation uses the default or explicit profile at ingress. Continuing and mutating calls resolve the saved owner, credential generation and route. |
 | `turn/start`, `turn/steer`, `turn/interrupt`, queue, goal and inline review | A writer lease pins the worker generation and revision. Steering and interrupts must name the active native turn. Queue and goal work holds the lease through native reconciliation. |
 | `model/list`, account, limits and config reads | Owner context or global default. Model cursors belong to the originating worker and generation. Credential fields are excluded from the renderer's config view. |
+| `account/gatewayOAuth/read` | Desktop startup reads the selected worker's native gateway policy and readiness. Any explicit provider must match that worker's effective provider. Gateway login and cancellation remain outside this transport. |
 | Thread, turn, item and usage notifications | Ordered on the owning worker's link and forwarded only with a verified thread binding and matching lifecycle. |
 | Native approvals, user input, MCP elicitation and dynamic tool calls | Frontend IDs are unique to the connection. Native IDs and the originating worker are preserved for replies and resolved events. Authorization refresh and unsupported attestation fail closed. |
 | Config writes, auth changes, remote control, unknown methods and unbound mutations | Refused by the versioned allowlist. Scoped canonical profile edits use the revision watcher; Desktop's global defaults write is outside this contract. |

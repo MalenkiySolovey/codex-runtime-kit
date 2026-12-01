@@ -285,6 +285,10 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                     responder = worker;
                     if (scope == CodexRpcScope.Profile && contextThread is { } viewThread)
                         _bindings.Resolve(viewThread, worker.Revision);
+                    if (method == "account/gatewayOAuth/read" && request["modelProvider"] is { } provider &&
+                        (provider is not JsonValue selector || !selector.TryGetValue<string>(out var providerId) ||
+                            !string.Equals(providerId, worker.ProviderId, StringComparison.Ordinal)))
+                        throw new CodexMultiplexerException("The selected connection does not own this gateway view.");
                     if (method == "model/list") ResolveModelCursor(worker, request);
                     if (thread is { } resuming && method == "thread/resume" && !worker.IsSubscribed(resuming))
                         await VerifyResumeBoundaryAsync(worker, resuming, lifetime.Token).ConfigureAwait(false);

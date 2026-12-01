@@ -27,7 +27,7 @@ internal static class CodexMultiplexerProtocol
         "thread/list" or "thread/loaded/list" or "project/list" or "project/read" or "threadSection/list" or
             "skills/list" or "hooks/list" or "windowsSandbox/readiness" => CodexRpcScope.Workspace,
         "model/list" or "modelProvider/list" or "modelProvider/capabilities/read" or
-            "account/read" or "getAuthStatus" or "account/rateLimits/read" or "account/usage/read" or
+            "account/read" or "account/gatewayOAuth/read" or "getAuthStatus" or "account/rateLimits/read" or "account/usage/read" or
             "config/read" or "configRequirements/read" or "permissionProfile/list" or
             "experimentalFeature/list" or "collaborationMode/list" or "mcpServerStatus/list" or
             "plugin/list" or "plugin/installed" or "plugin/read" or "app/list" or "app/installed" =>

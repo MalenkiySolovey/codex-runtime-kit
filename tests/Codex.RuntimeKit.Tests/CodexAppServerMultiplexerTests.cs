@@ -134,6 +134,34 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Fact]
+    public async Task GatewayReadinessUsesTheSelectedWorkerAndRejectsOtherProvidersAndLogin()
+    {
+        await using var fixture = new Fixture();
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var thread = await desktop.StartThreadAsync();
+        fixture.Router.SetDefaultProfile(fixture.B);
+        await desktop.StartThreadAsync();
+        var left = fixture.Processes[fixture.A];
+        var right = fixture.Processes[fixture.B];
+        right.GatewayRequired = true;
+
+        var global = await desktop.CallAsync("account/gatewayOAuth/read", new { });
+        Assert.Equal(fixture.B.ToString("D"), ReadString(global, "providerName"));
+        Assert.True(global.GetProperty("required").GetBoolean());
+        fixture.Router.SetDesktopThread(thread);
+        var selected = await desktop.CallAsync("account/gatewayOAuth/read", new { modelProvider = "openai" });
+        Assert.Equal(fixture.A.ToString("D"), ReadString(selected, "providerName"));
+        Assert.False(selected.GetProperty("required").GetBoolean());
+
+        Assert.Null(await desktop.TryCallAsync("account/gatewayOAuth/read", new { modelProvider = "unrelated" }));
+        Assert.Null(await desktop.TryCallAsync("account/gatewayOAuth/login", new { modelProvider = "openai" }));
+        Assert.Null(await desktop.TryCallAsync("account/gatewayOAuth/cancel", new { }));
+        Assert.Single(left.Methods, method => method == "account/gatewayOAuth/read");
+        Assert.Single(right.Methods, method => method == "account/gatewayOAuth/read");
+        Assert.DoesNotContain(left.Methods.Concat(right.Methods), method => method is "account/gatewayOAuth/login" or "account/gatewayOAuth/cancel");
+    }
+
+    [Fact]
     public async Task LoadedThreadPagesUseNativeIdsAcrossWorkers()
     {
         await using var fixture = new Fixture();
@@ -210,6 +238,7 @@ public sealed class CodexAppServerMultiplexerTests
         public int ProcessId { get; } = Random.Shared.Next(1, int.MaxValue);
         public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
         public bool HasExited => false;
+        public bool GatewayRequired { get; set; }
         public ConcurrentQueue<string> Methods { get; } = new();
         public Channel<JsonElement> ApprovalReplies { get; } = Channel.CreateUnbounded<JsonElement>();
         public TaskCompletionSource StartReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -270,6 +299,7 @@ public sealed class CodexAppServerMultiplexerTests
                             nextCursor = (string?)null,
                         },
                         "model/list" => new { data = Array.Empty<object>(), nextCursor = "native-cursor" },
+                        "account/gatewayOAuth/read" => new { providerId = "openai", providerName = profile.ToString("D"), required = GatewayRequired },
                         "config/read" => new
                         {
                             config = new
