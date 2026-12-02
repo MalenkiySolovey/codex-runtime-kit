@@ -93,6 +93,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     {
         var multiplexer = new CodexAppServerMultiplexer(installation, workspace, store, profiles,
             defaultProfileId, project, workerDirectory, observer);
+        multiplexer.RequireDesktopDraftStarts();
         var backend = new CodexManagedDesktopBackend(installation, workspace, null, project, workerDirectory, observer, null, multiplexer);
         try
         {

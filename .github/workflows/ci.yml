@@ -30,3 +30,6 @@ jobs:
       - name: Verify RuntimeKit
         shell: pwsh
         run: ./eng/quality/verify.ps1
+
+      - name: Test managed Desktop renderer
+        run: node --test tests/renderer/managed-profile-selector.test.cjs tests/renderer/managed-api-usage.test.cjs

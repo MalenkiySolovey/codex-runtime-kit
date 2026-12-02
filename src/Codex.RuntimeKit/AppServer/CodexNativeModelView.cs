@@ -12,7 +12,10 @@ public sealed record CodexNativeModel(
     IReadOnlyList<CodexNativeReasoningOption> Efforts,
     bool Hidden,
     bool IsDefault,
-    string? MultiAgentVersion);
+    string? MultiAgentVersion)
+{
+    internal IReadOnlyList<string> InputModalities { get; init; } = [];
+}
 
 /// <summary>Reads the model view under the supplied worker's authorization.</summary>
 public static class CodexNativeModelView
@@ -75,8 +78,14 @@ public static class CodexNativeModelView
             }
         }
 
+        var modalities = value.TryGetProperty("inputModalities", out var input) && input.ValueKind == JsonValueKind.Array &&
+            input.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String)
+            ? input.EnumerateArray().Select(item => item.GetString()!).ToArray() : [];
         return new(id, model, ReadString(value, "displayName") ?? model, ReadString(value, "defaultReasoningEffort"),
-            options.AsReadOnly(), ReadBoolean(value, "hidden"), ReadBoolean(value, "isDefault"), ReadString(value, "multiAgentVersion"));
+            options.AsReadOnly(), ReadBoolean(value, "hidden"), ReadBoolean(value, "isDefault"), ReadString(value, "multiAgentVersion"))
+        {
+            InputModalities = modalities,
+        };
     }
 
     private static string? ReadString(JsonElement value, string name) =>

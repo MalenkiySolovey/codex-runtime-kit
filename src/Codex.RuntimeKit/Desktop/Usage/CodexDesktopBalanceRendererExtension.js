@@ -2,11 +2,14 @@
   const nativeAnchor = "[data-ambient-usage-label]";
   const toolbarAnchor = "[data-app-shell-header-toolbar]";
   const rootAttribute = "data-codex-control-center-api-balance";
+  const scopeAttribute = "data-ccc-managed-api-usage-scope";
+  const scopeChanged = "ccc-managed-api-usage-scope";
   const leaseMilliseconds = 12000;
   const listeners = new AbortController();
   let surface = null;
   let lastPayload = null;
   let lease = null;
+  let managedScope;
 
   const displayText = (text, maximum) =>
     typeof text === "string" && text.trim().length > 0 && text.length <= maximum &&
@@ -32,7 +35,11 @@
     surface?.root.remove();
     surface = null;
     lastPayload = null;
+    managedScope = undefined;
   };
+
+  const ownsScope = (scope) => typeof scope === "string" && /^[0-9a-f]{64}$/.test(scope) &&
+    document.documentElement.getAttribute(scopeAttribute) === scope;
 
   const closePanel = () => {
     if (!surface || surface.panel.hidden) return;
@@ -141,8 +148,11 @@
     positionPanel();
   };
 
-  const update = (value) => {
+  const update = (input) => {
     if (listeners.signal.aborted) return;
+    const scope = input?.managedScope;
+    if (scope !== undefined && !ownsScope(scope)) return;
+    const value = scope === undefined ? input : input.presentation;
     clearTimeout(lease);
     const native = uniqueVisible(nativeAnchor);
     const anchor = native || uniqueVisible(toolbarAnchor);
@@ -157,6 +167,7 @@
     } else if (anchor.nextElementSibling !== surface.root) {
       anchor.after(surface.root);
     }
+    managedScope = scope;
 
     const content = JSON.stringify(value);
     if (content !== lastPayload) {
@@ -175,6 +186,12 @@
   }, capture);
   window.addEventListener("resize", positionPanel, { signal: listeners.signal });
   window.addEventListener("scroll", positionPanel, capture);
+  window.addEventListener(scopeChanged, () => {
+    if (managedScope !== undefined && !ownsScope(managedScope)) {
+      clearTimeout(lease);
+      removeSurface();
+    }
+  }, { signal: listeners.signal });
 
   const cleanup = () => {
     listeners.abort();

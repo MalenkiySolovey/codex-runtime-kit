@@ -21,6 +21,7 @@ internal static class CodexMultiplexerProtocol
 {
     internal const string DesktopVersion = "26.1120.6357.0";
     internal const string NativeVersion = "0.171.0-alpha.13.2";
+    internal const string ThreadSettingsUpdated = "thread/settings/updated";
 
     public static CodexRpcScope Classify(string method) => method switch
     {
@@ -33,7 +34,7 @@ internal static class CodexMultiplexerProtocol
             "plugin/list" or "plugin/installed" or "plugin/read" or "app/list" or "app/installed" =>
             CodexRpcScope.Profile,
         "thread/start" => CodexRpcScope.NewThread,
-        "thread/read" or "thread/turns/list" or "thread/items/list" or "thread/items/read" => CodexRpcScope.ThreadRead,
+        "thread/read" or "thread/turns/list" or "thread/items/list" or "thread/items/read" or "thread/attachment/list" => CodexRpcScope.ThreadRead,
         "thread/resume" or "thread/unsubscribe" or "thread/archive" or "thread/unarchive" or "thread/name/set" or
             "thread/readState/update" or "thread/settings/update" or "thread/queue/list" or "thread/goal/get" =>
             CodexRpcScope.Thread,
@@ -47,7 +48,7 @@ internal static class CodexMultiplexerProtocol
     public static bool IsThreadNotification(string method) => method is
         "error" or "thread/started" or "thread/status/changed" or "thread/readState/changed" or
         "thread/archived" or "thread/unarchived" or "thread/closed" or "thread/name/updated" or
-        "thread/goal/updated" or "thread/goal/cleared" or "thread/queue/changed" or "thread/settings/updated" or
+        "thread/goal/updated" or "thread/goal/cleared" or "thread/queue/changed" or ThreadSettingsUpdated or
         "thread/tokenUsage/updated" or "turn/started" or "turn/completed" or "turn/diff/updated" or "turn/plan/updated" or
         "item/started" or "item/completed" or "item/agentMessage/delta" or "item/plan/delta" or
         "item/commandExecution/outputDelta" or "item/commandExecution/terminalInteraction" or
@@ -61,6 +62,38 @@ internal static class CodexMultiplexerProtocol
         "item/commandExecution/requestApproval" or "item/fileChange/requestApproval" or
         "item/tool/requestUserInput" or "item/permissions/requestApproval" or
         "mcpServer/elicitation/request" or "item/tool/call";
+
+    public static bool IsStoredThreadRead(string method) =>
+        Classify(method) == CodexRpcScope.ThreadRead || method is "thread/goal/get" or "thread/queue/list";
+
+    internal static JsonElement ReplacementSettings(Guid thread, JsonElement resume)
+    {
+        var mode = Property(resume, "collaborationMode");
+        var selection = Property(mode, "settings");
+        var effort = Property(resume, "reasoningEffort");
+        var modeEffort = Property(selection, "reasoning_effort");
+        if (ReadThreadId(resume) != thread || ReadString(resume, "model") is not { Length: > 0 } model ||
+            ReadString(resume, "modelProvider") is not { Length: > 0 } ||
+            ReadString(resume, "cwd") is not { Length: > 0 } ||
+            ReadString(resume, "approvalsReviewer") is not { Length: > 0 } ||
+            Property(resume, "approvalPolicy").ValueKind is not (JsonValueKind.String or JsonValueKind.Object) ||
+            Property(resume, "sandbox").ValueKind != JsonValueKind.Object ||
+            ReadString(mode, "mode") is not ("default" or "plan") || ReadString(selection, "model") != model ||
+            effort.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String) ||
+            modeEffort.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String) ||
+            ReadString(selection, "reasoning_effort") != ReadString(resume, "reasoningEffort"))
+            throw new CodexMultiplexerException("The target App Server did not confirm consistent composer settings.");
+
+        // Resume on the migration socket is invisible to an already open composer. Project only the
+        // settings that the target actually returned, using the qualified Desktop notification shape.
+        var settings = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var name in new[] { "model", "modelProvider", "cwd", "approvalPolicy", "approvalsReviewer", "collaborationMode",
+            "activePermissionProfile", "disabledPluginIds", "multiAgentMode", "serviceTier" })
+            if (Property(resume, name) is { ValueKind: not JsonValueKind.Undefined } value) settings.Add(name, value);
+        settings.Add("sandboxPolicy", Property(resume, "sandbox"));
+        if (effort.ValueKind != JsonValueKind.Undefined) settings.Add("effort", effort);
+        return JsonSerializer.SerializeToElement(new { method = ThreadSettingsUpdated, @params = new { threadId = thread, threadSettings = settings } });
+    }
 
     public static JsonObject PrepareParameters(string method, JsonElement parameters)
     {

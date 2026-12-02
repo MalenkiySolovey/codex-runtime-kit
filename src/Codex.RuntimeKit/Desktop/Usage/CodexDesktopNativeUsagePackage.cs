@@ -19,10 +19,10 @@ public sealed partial class CodexDesktopNativeUsagePackage(ICodexDesktopStorePac
     private const string FactorySlot = "/* CODEX_NATIVE_USAGE_FACTORY */ null";
     private const string RuntimeSlot = "/* CODEX_NATIVE_USAGE_RUNTIME */ null";
     private const string ResourceName = "Codex.RuntimeKit.Desktop.Usage.CodexDesktopNativeUsage.js";
-    private const string TemplateSha256 = "C6F7D35E6A532F3638D1BBBEADEBDE733FEF8785E59759FF6DAB8FBE36258432";
+    private const string TemplateSha256 = "62CA2963C5B7E1D7DB5B9888DAF725CB33B3BAE6D6D7841CB34F4CBCA4772F56";
     private const int MaximumAssetBytes = 4 * 1024 * 1024;
     private const long MaximumScanBytes = 512L * 1024 * 1024;
-    private static readonly Version RecipeVersion = new(2, 4, 0);
+    private static readonly Version RecipeVersion = new(2, 4, 1);
     private static readonly UTF8Encoding SourceEncoding = new(false, true);
     private readonly ICodexDesktopStorePackageVerifier _verifier = verifier ?? throw new ArgumentNullException(nameof(verifier));
     private readonly Dictionary<ArchiveIdentity, Resolution> _recipes = [];

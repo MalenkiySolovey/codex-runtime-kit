@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
+using Codex.RuntimeKit.Lifecycle;
 using static Codex.RuntimeKit.AppServer.CodexMultiplexerProtocol;
 
 namespace Codex.RuntimeKit.AppServer;
@@ -17,7 +18,21 @@ public sealed partial class CodexAppServerMultiplexer
         try { await desktop.RunAsync().ConfigureAwait(false); }
         finally
         {
+            // Reset the owned view before a replacement frontend can register.
+            DetachDesktopComposer(desktop.Id);
             Interlocked.CompareExchange(ref _desktop, null, desktop);
+        }
+    }
+
+    internal void DetachDesktopComposer(Guid connectionId)
+    {
+        lock (_selection)
+        {
+            if (Volatile.Read(ref _desktop)?.Id != connectionId) return;
+            foreach (var draft in _desktopDraftStarts.Values.Where(value => value.Connection == connectionId).ToArray())
+                _desktopDraftStarts.Remove(draft.DraftId);
+            foreach (var ticket in _defaultsTickets.Where(pair => pair.Value.Scope.Connection == connectionId).ToArray())
+                _defaultsTickets.Remove(ticket.Key);
             SetDesktopThread(null);
         }
     }
@@ -45,10 +60,16 @@ public sealed partial class CodexAppServerMultiplexer
         finally { entry.Gate.Release(); }
     }
 
-    private void PublishThread(Worker worker, JsonElement frame)
+    private void PublishThread(Worker worker, JsonElement frame, CodexThreadBinding? owner = null)
     {
-        if (_profiles.TryGetValue(worker.Revision.ProfileId, out var entry) && Volatile.Read(ref entry.Worker) == worker)
-            Volatile.Read(ref _desktop)?.Publish(frame);
+        if (!_profiles.TryGetValue(worker.Revision.ProfileId, out var entry) || Volatile.Read(ref entry.Worker) != worker) return;
+        if (ReadThreadId(Property(frame, "params")) is { } id && _bindings.ReadLogicalThread(id) is { } state)
+        {
+            if (state.CurrentNativeId != id || (state.Pending is not null && owner is null)) return;
+            owner ??= _bindings.Find(id);
+            frame = ProjectLogicalFrame(frame, id);
+        }
+        Volatile.Read(ref _desktop)?.Publish(frame, owner);
     }
 
     private sealed class DesktopClient : IAsyncDisposable
@@ -56,7 +77,7 @@ public sealed partial class CodexAppServerMultiplexer
         private readonly CodexAppServerMultiplexer _host;
         private readonly WebSocket _socket;
         private readonly CancellationTokenSource _stop;
-        private readonly Channel<byte[]> _outbound = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(128)
+        private readonly Channel<OutboundFrame> _outbound = Channel.CreateBounded<OutboundFrame>(new BoundedChannelOptions(128)
         {
             SingleReader = true,
             FullMode = BoundedChannelFullMode.Wait,
@@ -195,8 +216,16 @@ public sealed partial class CodexAppServerMultiplexer
             var id = Property(frame, "id");
             try
             {
-                var response = await _host.RouteAsync(method, Property(frame, "params"), null, null, true, _stop.Token).ConfigureAwait(false);
-                Offer(WithId(response, id));
+                CodexThreadBinding? routedOwner = null;
+                DesktopAccountPublication? account = null;
+                var response = await _host.RouteAsync(method, Property(frame, "params"), null, null, _stop.Token,
+                    owner => routedOwner = owner, _id, publication => account = publication).ConfigureAwait(false);
+                lock (_state)
+                {
+                    // Serialize the last owner check with the replacement notification, not just with the native RPC.
+                    Offer(StillOwns(routedOwner) ? WithId(response, id) :
+                        Error(id, "The chat's connection changed. Read its current owner before retrying."), account, id);
+                }
             }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
             catch (Exception exception) when (IsManagedFailure(exception) || exception is ArgumentException or FormatException or OperationCanceledException)
@@ -214,12 +243,22 @@ public sealed partial class CodexAppServerMultiplexer
             }
         }
 
-        public void Publish(JsonElement frame)
+        private bool StillOwns(CodexThreadBinding? owner) => owner is null || _host.FindThreadOwner(owner.ThreadId) == owner;
+
+        public void Publish(JsonElement frame, CodexThreadBinding? owner)
         {
             lock (_state)
             {
-                if (_initialized && ReadString(frame, "method") is { } method && !_optOut.Contains(method))
+                if (_initialized && ReadString(frame, "method") is { } method && !_optOut.Contains(method) && StillOwns(owner))
                     Offer(frame);
+            }
+        }
+
+        public void PublishAccount(JsonElement frame, string method, DesktopAccountPublication scope)
+        {
+            lock (_state)
+            {
+                if (_initialized && !_optOut.Contains(method)) Offer(frame, scope);
             }
         }
 
@@ -229,7 +268,7 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 if (!_initialized || _offers.Count >= 64) return false;
                 var id = $"managed:{_id:N}:{checked(++_nextOffer)}";
-                if (!Offer(WithId(frame, JsonSerializer.SerializeToElement(id)))) return false;
+                if (!Offer(WithId(_host.ProjectLogicalFrame(frame, call.Thread), JsonSerializer.SerializeToElement(id)))) return false;
                 call.FrontendId = id;
                 _offers.Add(id, (worker, call));
                 return true;
@@ -264,15 +303,16 @@ public sealed partial class CodexAppServerMultiplexer
                 if (call.FrontendId is not { } key || !_offers.Remove(key) || _optOut.Contains("serverRequest/resolved")) return;
                 var outbound = JsonNode.Parse(frame.GetRawText())!;
                 outbound["params"]!["requestId"] = key;
-                Offer(JsonSerializer.SerializeToElement(outbound));
+                Offer(_host.ProjectLogicalFrame(JsonSerializer.SerializeToElement(outbound), call.Thread));
             }
         }
 
-        private bool Offer(JsonElement frame)
+        private bool Offer(JsonElement frame, DesktopAccountPublication? account = null, JsonElement replyId = default)
         {
             if (_stop.IsCancellationRequested) return false;
             var bytes = JsonSerializer.SerializeToUtf8Bytes(frame);
-            if (Interlocked.Add(ref _queuedBytes, bytes.Length) <= 32 * 1024 * 1024 && _outbound.Writer.TryWrite(bytes))
+            if (Interlocked.Add(ref _queuedBytes, bytes.Length) <= 32 * 1024 * 1024 &&
+                _outbound.Writer.TryWrite(new(bytes, account, replyId)))
                 return true;
             Interlocked.Add(ref _queuedBytes, -bytes.Length);
             _stop.Cancel();
@@ -283,12 +323,22 @@ public sealed partial class CodexAppServerMultiplexer
         {
             try
             {
-                await foreach (var bytes in _outbound.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
+                await foreach (var frame in _outbound.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
                 {
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
                     deadline.CancelAfter(TimeSpan.FromSeconds(10));
-                    try { await _socket.SendAsync(bytes, WebSocketMessageType.Text, true, deadline.Token).ConfigureAwait(false); }
-                    finally { Interlocked.Add(ref _queuedBytes, -bytes.Length); }
+                    try
+                    {
+                        // A frame may wait behind pending thread traffic while the visible default changes.
+                        var bytes = frame.Bytes;
+                        if (frame.Account is { } scope && !_host.IsCurrentAccountPublication(scope))
+                        {
+                            if (frame.ReplyId.ValueKind == JsonValueKind.Undefined) continue;
+                            bytes = JsonSerializer.SerializeToUtf8Bytes(Error(frame.ReplyId, StaleAccountView));
+                        }
+                        await _socket.SendAsync(bytes, WebSocketMessageType.Text, true, deadline.Token).ConfigureAwait(false);
+                    }
+                    finally { Interlocked.Add(ref _queuedBytes, -frame.Bytes.Length); }
                 }
             }
             catch (Exception exception) when (IsManagedFailure(exception) || exception is OperationCanceledException)
@@ -296,6 +346,8 @@ public sealed partial class CodexAppServerMultiplexer
                 _stop.Cancel();
             }
         }
+
+        private sealed record OutboundFrame(byte[] Bytes, DesktopAccountPublication? Account, JsonElement ReplyId);
 
         public async ValueTask DisposeAsync()
         {

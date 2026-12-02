@@ -11,8 +11,8 @@ namespace Codex.RuntimeKit.Desktop.Usage;
 public static class CodexDesktopBalanceRendererExtension
 {
     public const string Id = "codex-control-center-api-balance";
-    public const string PackageVersion = "0.1.1";
-    public const string ApprovedSha256 = "0940F0BC71FD14FE89A732B0D802CE17340FC71EFC8B59DED3FD6D512457367D";
+    public const string PackageVersion = "0.1.2";
+    public const string ApprovedSha256 = "E142670DC3AF527048A3C3A2514C434646FF5558E7F74A1F705B8AB201AB4A48";
     private const string ResourceName = "Codex.RuntimeKit.Desktop.Usage.CodexDesktopBalanceRendererExtension.js";
 
     public const string RootAttribute = "data-codex-control-center-api-balance";

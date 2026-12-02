@@ -51,6 +51,17 @@ public sealed class CodexDesktopUsageAttachment(
     public bool Matches(CodexDesktopDebugEndpoint activeEndpoint, CodexDesktopRendererTarget activeTarget, bool currentPreference) =>
         endpoint == activeEndpoint && renderer.Target == activeTarget && preferNative == currentPreference;
 
+    /// <summary>Publishes only while the managed selector confirms the same session, default, and configuration.</summary>
+    public Task<CodexDesktopUsageResult> PresentManagedAsync(CodexDesktopUsageScope scope,
+        Func<CodexDesktopUsageSurface, JsonElement?> getCurrentPayload, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(getCurrentPayload);
+        var managedScope = scope.Marker;
+        return PresentAsync(surface => getCurrentPayload(surface) is { } presentation
+            ? JsonSerializer.SerializeToElement(new { managedScope, presentation }) : null, cancellationToken);
+    }
+
     public async Task<CodexDesktopUsageResult> PresentAsync(
         Func<CodexDesktopUsageSurface, JsonElement?> getCurrentPayload, CancellationToken cancellationToken = default)
     {

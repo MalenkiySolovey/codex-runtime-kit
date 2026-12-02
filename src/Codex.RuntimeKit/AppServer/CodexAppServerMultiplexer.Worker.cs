@@ -21,8 +21,8 @@ public sealed partial class CodexAppServerMultiplexer
         private readonly Dictionary<Guid, Execution> _executions = [];
         private readonly Dictionary<Guid, ThreadState> _subscriptions = [];
         private readonly Dictionary<Guid, JsonElement> _startingThreads = [];
+        private readonly Dictionary<Guid, MigrationPhase> _migrationThreads = [];
         private readonly Dictionary<string, ServerCall> _approvals = new(StringComparer.Ordinal);
-        private readonly List<ForkAdmission> _uncertainForks = [];
         private readonly Task _receive;
         private readonly int _processId;
         private readonly DateTimeOffset _startedAt;
@@ -54,11 +54,16 @@ public sealed partial class CodexAppServerMultiplexer
         public string ProviderId { get; }
         public Guid Id { get; }
         public long Generation { get; }
+        public CodexThreadWriterIdentity WriterIdentity => new(_processId, _startedAt, Native.ExecutablePath);
         public bool IsConnected { get { lock (_state) return _connected; } }
         public bool AuthorizationRejected { get { lock (_state) return _authorizationRejected; } }
         public bool CanRetire
         {
-            get { lock (_state) return _connected && _pending.Count == 0 && _executions.Count == 0 && _approvals.Count == 0; }
+            get
+            {
+                lock (_state) return _connected && _pending.Count == 0 && _executions.Count == 0 && _approvals.Count == 0 &&
+                    _migrationThreads.Count == 0;
+            }
         }
 
         public CodexMultiplexerWorkerStatus Status
@@ -84,8 +89,17 @@ public sealed partial class CodexAppServerMultiplexer
         public bool HasThreadWork(Guid thread)
         {
             lock (_state)
-                return _executions.ContainsKey(thread) || _pending.Values.Any(pending => pending.Thread == thread) ||
-                    _approvals.Values.Any(call => call.Thread == thread) || _uncertainForks.Any(fork => fork.Thread == thread);
+                return _executions.ContainsKey(thread) || _migrationThreads.ContainsKey(thread) ||
+                    _pending.Values.Any(pending => pending.Thread == thread) ||
+                    _approvals.Values.Any(call => call.Thread == thread);
+        }
+
+        public bool CanRetireForReplacement(Guid thread)
+        {
+            lock (_state)
+                return _subscriptions.Keys.All(id => id == thread) && _executions.Count == 0 &&
+                    _approvals.Count == 0 &&
+                    _pending.Values.All(request => request.Migration?.Thread == thread);
         }
 
         public CodexMultiplexerExecutionStatus? DescribeExecution(Guid thread)
@@ -105,7 +119,8 @@ public sealed partial class CodexAppServerMultiplexer
         }
 
         public async Task<Task<JsonElement>> SendRequestAsync(string method, JsonObject parameters, Guid? thread,
-            CodexRpcScope scope, CodexRevisionExecutionLease? revision, CancellationToken cancellationToken, ForkAdmission? fork = null)
+            CodexRpcScope scope, CodexRevisionExecutionLease? revision, CancellationToken cancellationToken,
+            MigrationAdmission? migration = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             ReadOnlyMemory<byte> packet;
@@ -113,12 +128,26 @@ public sealed partial class CodexAppServerMultiplexer
             lock (_state)
             {
                 if (!_connected) throw new CodexMultiplexerException("The owning App Server is disconnected.", true);
+                if (migration is not null)
+                {
+                    var valid = method is ("thread/resume" or "thread/unsubscribe") && thread == migration.Thread &&
+                        migration.Subscribe == (method == "thread/resume") &&
+                        (migration.Subscribe
+                            ? !_subscriptions.ContainsKey(migration.Thread) && !_migrationThreads.ContainsKey(migration.Thread)
+                            : _subscriptions.ContainsKey(migration.Thread) &&
+                              (!_migrationThreads.TryGetValue(migration.Thread, out var phase) || phase == MigrationPhase.Subscribed)) &&
+                        !_executions.ContainsKey(migration.Thread) &&
+                        !_approvals.Values.Any(call => call.Thread == migration.Thread) &&
+                        !_pending.Values.Any(request => request.Thread == migration.Thread);
+                    if (!valid)
+                        throw new CodexMultiplexerException("The native migration request is outside its verified idle boundary.");
+                }
                 if (_authorizationRejected && (CodexDesktopThreadScope.IsExecutionBoundary(method) ||
                     scope is CodexRpcScope.Profile or CodexRpcScope.ScheduledWork))
                     throw new CodexMultiplexerException(CodexNativeChatGptAccount.RejectedMessage);
                 if (_pending.Count >= 64)
                     throw new CodexMultiplexerException("The owning App Server has too many pending operations.");
-                if (method is "thread/start" or "thread/resume" or "thread/fork" && _subscriptions.Count >= 256 &&
+                if (method is "thread/start" or "thread/resume" && _subscriptions.Count >= 256 &&
                     (thread is not { } target || !_subscriptions.ContainsKey(target)))
                     throw new CodexMultiplexerException("Close a native thread subscription before preparing another one.");
                 if (method is "thread/unsubscribe" or "thread/archive" && thread is { } closing && _executions.ContainsKey(closing))
@@ -157,11 +186,11 @@ public sealed partial class CodexAppServerMultiplexer
                 {
                     var id = checked(++_nextId);
                     var frame = JsonSerializer.SerializeToElement(new { id, method, @params = parameters });
-                    if (fork is null && !Scope.TryAdmit(frame))
+                    if (migration is null && !Scope.TryAdmit(frame))
                         throw new CodexMultiplexerException("The request is outside the bound profile, model, or effective configuration.");
                     var payload = JsonSerializer.SerializeToUtf8Bytes(frame);
-                    packet = fork is null ? Scope.PrepareNativeRequest(frame, payload) : payload;
-                    pending = new(method, thread, execution, reserved ? null : revision, fork, scope);
+                    packet = migration is null ? Scope.PrepareNativeRequest(frame, payload) : payload;
+                    pending = new(method, thread, execution, reserved ? null : revision, migration, scope);
                     if (execution is not null)
                     {
                         if (scope == CodexRpcScope.ScheduledWork) execution.ScheduledWork = true;
@@ -170,6 +199,14 @@ public sealed partial class CodexAppServerMultiplexer
                         if (reserved) _executions.Add(thread!.Value, execution);
                     }
                     _pending.Add(id, pending);
+                    if (migration is not null)
+                    {
+                        migration.WasStaged = _migrationThreads.ContainsKey(migration.Thread);
+                        _migrationThreads[migration.Thread] = migration.Subscribe
+                            ? MigrationPhase.AwaitingResume
+                            : MigrationPhase.AwaitingUnsubscribe;
+                        migration.State = MigrationRequestState.AwaitingResponse;
+                    }
                 }
                 catch
                 {
@@ -186,6 +223,54 @@ public sealed partial class CodexAppServerMultiplexer
                 MarkDisconnected();
             }
             return pending.Completion.Task;
+        }
+
+        /// <summary>
+        /// Sends the two native operations used by a verified same-thread replacement. The
+        /// managed binding intentionally remains on the source until the caller publishes it.
+        /// </summary>
+        public async Task<JsonElement> SendMigrationControlAsync(MigrationAdmission migration, JsonObject parameters,
+            CancellationToken cancellationToken)
+        {
+            var method = migration.Subscribe ? "thread/resume" : "thread/unsubscribe";
+            var pending = await SendRequestAsync(method, parameters, migration.Thread, CodexRpcScope.Thread, null,
+                cancellationToken, migration: migration).ConfigureAwait(false);
+            var response = await AwaitResponseAsync(pending, cancellationToken).ConfigureAwait(false);
+            if (Property(Property(response, "error"), "code") is { ValueKind: JsonValueKind.Number } code &&
+                code.TryGetInt32(out var value))
+                throw new CodexAppServerRpcException(migration.Subscribe
+                    ? "The native App Server rejected the target resume."
+                    : "The native App Server rejected the thread detachment.", value, null);
+            return Property(response, "result");
+        }
+
+        public CodexThreadBinding PublishReplacement(Guid thread, CodexDesktopThreadScope.ModelSelection selection,
+            JsonElement composerSettings, Func<CodexThreadBinding> publish)
+        {
+            lock (_state)
+            {
+                if (!_connected || !_subscriptions.TryGetValue(thread, out var state) ||
+                    _migrationThreads.GetValueOrDefault(thread) != MigrationPhase.Subscribed ||
+                    ReadString(state.Status ?? default, "type") != "idle" || _authorizationRejected)
+                    throw new CodexMultiplexerException("The target is no longer subscribed at a verified idle boundary.", true);
+                var binding = publish();
+                Scope.RecordSelection(thread, selection, replace: true);
+                // Keep the publication ahead of any post-commit native settings event or request.
+                // A frontend delivery failure cannot undo the durable owner commit.
+                try { _host.PublishThread(this, composerSettings, binding); }
+                catch (Exception error) when (IsManagedFailure(error)) { }
+                _migrationThreads.Remove(thread);
+                return binding;
+            }
+        }
+
+        public void ForgetArchivedLogicalThread(Guid thread)
+        {
+            lock (_state)
+            {
+                _migrationThreads.Remove(thread);
+                _subscriptions.Remove(thread);
+            }
         }
 
         private async Task SendAsync(ReadOnlyMemory<byte> packet, CancellationToken cancellationToken)
@@ -240,8 +325,31 @@ public sealed partial class CodexAppServerMultiplexer
                         ReadThreadId(result) != pending.Thread)
                         throw new InvalidDataException("The native server returned another thread.");
 
-                    if (pending.Fork is { } fork && result.ValueKind != JsonValueKind.Undefined)
-                        CommitFork(fork, result);
+                    if (pending.Migration is { } migration)
+                    {
+                        if (result.ValueKind == JsonValueKind.Undefined)
+                        {
+                            if (Property(Property(frame, "error"), "code") is not { ValueKind: JsonValueKind.Number } code ||
+                                !code.TryGetInt32(out _)) throw new InvalidDataException("Malformed migration error.");
+                            if (migration.WasStaged) _migrationThreads[migration.Thread] = MigrationPhase.Subscribed;
+                            else _migrationThreads.Remove(migration.Thread);
+                            migration.State = MigrationRequestState.Rejected;
+                        }
+                        else if (migration.Subscribe)
+                        {
+                            SetSubscription(migration.Thread, true);
+                            _migrationThreads[migration.Thread] = MigrationPhase.Subscribed;
+                            migration.State = MigrationRequestState.Confirmed;
+                        }
+                        else
+                        {
+                            if (ReadString(result, "status") is not ("unsubscribed" or "notSubscribed" or "notLoaded"))
+                                throw new InvalidDataException("The native server did not confirm detachment.");
+                            SetSubscription(migration.Thread, false);
+                            _migrationThreads.Remove(migration.Thread);
+                            migration.State = MigrationRequestState.Confirmed;
+                        }
+                    }
                     else
                         Scope.InspectNativeFrame(frame, packet, setSubscription: SetSubscription);
                     if (ReadThreadId(result) is { } thread && _subscriptions.TryGetValue(thread, out var state))
@@ -259,7 +367,7 @@ public sealed partial class CodexAppServerMultiplexer
                         if (IsTerminal(turn)) execution.Terminal = true;
                         UpdateExecution(execution);
                     }
-                    if (pending.Method is "thread/start" or "thread/fork" && !_pending.Values.Any(x => x.Method is "thread/start" or "thread/fork"))
+                    if (pending.Method == "thread/start" && !_pending.Values.Any(x => x.Method == "thread/start"))
                         _startingThreads.Clear();
                 }
                 pending.Completion.TrySetResult(frame.Clone());
@@ -272,21 +380,8 @@ public sealed partial class CodexAppServerMultiplexer
             finally
             {
                 pending?.Revision?.Dispose();
-                pending?.Fork?.Writer.Dispose();
                 if (pending is not null && CanRetire) _host.SignalIdleBoundary(Revision.ProfileId);
             }
-        }
-
-        private void CommitFork(ForkAdmission fork, JsonElement result)
-        {
-            var thread = Property(result, "thread");
-            if (ReadGuid(thread, "id") is not { } created || created == fork.Thread ||
-                ReadString(thread, "modelProvider") != ProviderId ||
-                ReadString(thread, "path") is not { } path || !File.Exists(_host._workspace.ResolveRolloutPath(path)) ||
-                _host._bindings.Find(created) is not null)
-                throw new InvalidDataException("The native server did not confirm a distinct, durable fork on the requested route.");
-            _host._bindings.BindNativeMigration(created, Revision, fork.Thread, fork.Source);
-            SetSubscription(created, true);
         }
 
         private async Task ReceiveEventAsync(string method, JsonElement frame, ReadOnlyMemory<byte> packet)
@@ -314,6 +409,11 @@ public sealed partial class CodexAppServerMultiplexer
                 ResolveApproval(parameters, thread, frame);
                 return;
             }
+            if (thread is null && packet.Length <= 64 * 1024 && IsVerifiedAccountNotification(method, parameters))
+            {
+                _host.PublishAccount(this, frame, method);
+                return;
+            }
             if (thread is not { } threadId || !IsThreadNotification(method)) return;
             lock (_state)
             {
@@ -321,7 +421,13 @@ public sealed partial class CodexAppServerMultiplexer
                 if (!_subscriptions.TryGetValue(threadId, out var state))
                 {
                     if (method == "thread/started" && packet.Length <= 64 * 1024 && _startingThreads.Count < 32 &&
-                        _pending.Values.Any(x => x.Method is "thread/start" or "thread/fork")) _startingThreads.TryAdd(threadId, frame.Clone());
+                        _pending.Values.Any(x => x.Method == "thread/start")) _startingThreads.TryAdd(threadId, frame.Clone());
+                    return;
+                }
+
+                if (_migrationThreads.ContainsKey(threadId))
+                {
+                    if (method == "thread/status/changed") RecordStatus(state, Property(parameters, "status"));
                     return;
                 }
 
@@ -502,7 +608,6 @@ public sealed partial class CodexAppServerMultiplexer
                 foreach (var request in _pending.Values)
                 {
                     request.Revision?.Dispose();
-                    if (request.Fork is { } fork) _uncertainForks.Add(fork);
                     request.Completion.TrySetException(new CodexMultiplexerException(
                         "The owning App Server disconnected before confirming the operation.", true));
                 }
@@ -510,6 +615,7 @@ public sealed partial class CodexAppServerMultiplexer
                 _startingThreads.Clear();
                 foreach (var call in _approvals.Values) call.Desktop.Forget(call);
                 _approvals.Clear();
+                _migrationThreads.Clear();
             }
         }
 
@@ -523,8 +629,6 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 foreach (var execution in _executions.Values) execution.Dispose();
                 _executions.Clear();
-                foreach (var fork in _uncertainForks) fork.Writer.Dispose();
-                _uncertainForks.Clear();
                 Scope.Dispose();
             }
             _socket.Dispose();
@@ -532,7 +636,7 @@ public sealed partial class CodexAppServerMultiplexer
         }
 
         private sealed record Pending(string Method, Guid? Thread, Execution? Execution, CodexRevisionExecutionLease? Revision,
-            ForkAdmission? Fork, CodexRpcScope Scope)
+            MigrationAdmission? Migration, CodexRpcScope Scope)
         {
             public TaskCompletionSource<JsonElement> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -541,6 +645,24 @@ public sealed partial class CodexAppServerMultiplexer
         {
             public JsonElement? Status;
             public string? LastTurn;
+        }
+
+        private enum MigrationPhase
+        {
+            AwaitingUnsubscribe,
+            AwaitingResume,
+            Subscribed,
+        }
+
+        public enum MigrationRequestState { NotDispatched, AwaitingResponse, Rejected, Confirmed }
+
+        public sealed class MigrationAdmission(Guid thread, bool subscribe)
+        {
+            private volatile MigrationRequestState _state;
+            public Guid Thread { get; } = thread;
+            public bool Subscribe { get; } = subscribe;
+            public bool WasStaged { get; set; }
+            public MigrationRequestState State { get => _state; set => _state = value; }
         }
 
         private sealed class Execution(CodexTurnLease writer, CodexRevisionExecutionLease revision, bool scheduled) : IDisposable

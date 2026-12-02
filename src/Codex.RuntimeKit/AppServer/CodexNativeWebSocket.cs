@@ -45,6 +45,7 @@ internal sealed class CodexNativeWebSocket : ICodexMultiplexerProcess
 
     int ICodexMultiplexerProcess.ProcessId => ProcessId;
     DateTimeOffset ICodexMultiplexerProcess.StartedAt => StartedAt;
+    string ICodexMultiplexerProcess.ExecutablePath => _executable;
     bool ICodexMultiplexerProcess.HasExited => HasExited;
     async Task<WebSocket> ICodexMultiplexerProcess.ConnectAsync(CancellationToken cancellationToken) =>
         await ConnectAsync(cancellationToken).ConfigureAwait(false);
@@ -101,20 +102,51 @@ internal sealed class CodexNativeWebSocket : ICodexMultiplexerProcess
 
             using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             wait.CancelAfter(options.ProcessStartTimeout);
-            while (owned.IsOwned)
+            try
             {
-                var listener = owned._identity.GetLoopbackListenerOwnerProcessId(port);
-                if (listener == owned._process.Id) return owned;
-                if (listener is not null) break;
-                await Task.Delay(200, wait.Token).ConfigureAwait(false);
+                await WaitForOwnedListenerAsync(owned._process.Id,
+                    () => owned._process.HasExited ? owned._process.ExitCode : null,
+                    () => owned.IsOwned,
+                    () => owned._identity.GetLoopbackListenerOwnerProcessId(port), wait.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && wait.IsCancellationRequested)
+            {
+                throw new TimeoutException("The owned Codex App Server did not open its loopback listener in time.", exception);
             }
 
-            throw new IOException("The local App Server listener did not belong to the started worker.");
+            return owned;
         }
         catch
         {
             if (owned is not null) await owned.DisposeAsync().ConfigureAwait(false);
             throw;
+        }
+    }
+
+    internal static async Task WaitForOwnedListenerAsync(int workerProcessId, Func<int?> readExitCode,
+        Func<bool> verifyWorkerIdentity, Func<int?> readListenerOwner, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            VerifyWorker();
+            var listener = readListenerOwner();
+            if (listener == workerProcessId)
+            {
+                VerifyWorker();
+                return;
+            }
+            if (listener is not null)
+                throw new IOException("The loopback App Server port is owned by another process.");
+            await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+        }
+
+        void VerifyWorker()
+        {
+            if (verifyWorkerIdentity()) return;
+            if (readExitCode() is { } code)
+                throw new IOException($"The owned Codex App Server exited before listener verification (exit code {code}).");
+            throw new IOException("The started Codex App Server identity could not be reverified.");
         }
     }
 
@@ -180,6 +212,7 @@ internal interface ICodexMultiplexerProcess : IAsyncDisposable
 {
     int ProcessId { get; }
     DateTimeOffset StartedAt { get; }
+    string ExecutablePath { get; }
     bool HasExited { get; }
     Task<WebSocket> ConnectAsync(CancellationToken cancellationToken);
 }
@@ -234,6 +267,9 @@ internal sealed class CodexNativeWebSocketRequests(WebSocket socket, bool leaveO
             if (method == "thread/goal/get" &&
                 CodexMultiplexerProtocol.ReadString(CodexMultiplexerProtocol.Property(data, "error"), "message") == "goals feature is disabled")
                 throw new CodexAppServerRpcException("goals feature is disabled", null, null);
+            if (method == "thread/fork" && CodexMultiplexerProtocol.Property(CodexMultiplexerProtocol.Property(data, "error"), "code") is
+                { ValueKind: JsonValueKind.Number } forkError && forkError.TryGetInt32(out var code))
+                throw new CodexAppServerRpcException("The native App Server rejected the continuation.", code, null);
             throw new IOException("The native worker could not confirm the requested operation.");
         }
 

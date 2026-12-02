@@ -55,7 +55,7 @@ public sealed partial class CodexAppServerMultiplexer
             persist?.Invoke(profileId);
             if (_defaultProfile == profileId) return;
             _defaultProfile = profileId;
-            _accountViewRevision++;
+            Interlocked.Increment(ref _accountViewRevision);
             _membershipRevision++;
         }
     }
@@ -102,7 +102,7 @@ public sealed partial class CodexAppServerMultiplexer
                 {
                     persistDefault?.Invoke(null);
                     _defaultProfile = Guid.Empty;
-                    _accountViewRevision++;
+                    Interlocked.Increment(ref _accountViewRevision);
                 }
                 foreach (var entry in newEntries) _profiles.TryAdd(entry.Id, entry);
                 _enabledProfiles = enabled;
@@ -156,7 +156,7 @@ public sealed partial class CodexAppServerMultiplexer
     {
         if (_capacity.Wait(0)) return;
         var view = GetDesktopView();
-        var currentOwner = view.Thread is { } thread ? _bindings.Find(thread)?.ProfileId : view.DraftProfile;
+        var currentOwner = view.Thread is { } thread ? FindThreadOwner(thread)?.ProfileId : view.DraftProfile;
         var candidates = _profiles.Values.Where(candidate => candidate != entry && candidate.Id != view.DefaultProfile &&
                 candidate.Id != currentOwner && Volatile.Read(ref candidate.Worker)?.CanRetire == true)
             .OrderBy(candidate => Interlocked.Read(ref candidate.LastUsed)).Take(3).ToArray();
@@ -169,7 +169,7 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 if (candidate.Worker is not { } worker || !await VerifyIdleAsync(worker, timeout.Token, allowStoredGoals: true)
                     .ConfigureAwait(false)) continue;
-                await RetireWorkerAsync(candidate).ConfigureAwait(false);
+                await RetireWorkerAsync(candidate, recordIdleRetirement: true).ConfigureAwait(false);
                 candidate.Revisions.PermitRevalidationAfterOwnedExit();
                 if (_capacity.Wait(0)) return;
             }
@@ -195,10 +195,11 @@ public sealed partial class CodexAppServerMultiplexer
                     try
                     {
                         if (IsProfileEnabled(entry.Id)) continue;
-                        if (entry.Worker is not { } worker || worker.Native.HasExited ||
-                            await VerifyIdleAsync(worker, stop, allowStoredGoals: true).ConfigureAwait(false))
+                        var worker = entry.Worker;
+                        var exited = worker is null || worker.Native.HasExited;
+                        if (exited || await VerifyIdleAsync(worker!, stop, allowStoredGoals: true).ConfigureAwait(false))
                         {
-                            await RetireWorkerAsync(entry).ConfigureAwait(false);
+                            await RetireWorkerAsync(entry, recordIdleRetirement: !exited).ConfigureAwait(false);
                             await ReleaseWarmProcessAsync(entry).ConfigureAwait(false);
                             entry.Revisions.PermitRevalidationAfterOwnedExit();
                         }

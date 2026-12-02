@@ -25,29 +25,38 @@ public static class CodexProcessLifecycle
         runningProcess = null;
         if (record.ProcessId <= 0)
             return record.ProcessStartMayHaveBeenIssued == false ? CodexProcessRecoveryState.Exited : CodexProcessRecoveryState.Unverified;
-        if (record.ProcessStartedAt == default)
-            return CodexProcessRecoveryState.Unverified;
+        return Recover(record.ProcessId, record.ProcessStartedAt, record.ProcessExecutablePath, out runningProcess);
+    }
+
+    internal static bool HasNativeWriterExited(CodexThreadWriterIdentity writer)
+    {
+        var state = Recover(writer.ProcessId, writer.StartedAt, writer.ExecutablePath, out var running);
+        running?.Dispose();
+        return state == CodexProcessRecoveryState.Exited;
+    }
+
+    private static CodexProcessRecoveryState Recover(int processId, DateTimeOffset expectedStart, string? executable,
+        out Process? runningProcess)
+    {
+        runningProcess = null;
+        if (processId <= 0 || expectedStart == default) return CodexProcessRecoveryState.Unverified;
 
         Process? candidate = null;
         try
         {
-            candidate = Process.GetProcessById(record.ProcessId);
+            try { candidate = Process.GetProcessById(processId); }
+            catch (ArgumentException) { return CodexProcessRecoveryState.Exited; }
             var startedAt = TryGetStartTime(candidate);
-            if (startedAt is null || startedAt < record.ProcessStartedAt) return CodexProcessRecoveryState.Unverified;
-            if (startedAt > record.ProcessStartedAt || candidate.HasExited) return CodexProcessRecoveryState.Exited;
-            if (record.ProcessExecutablePath is { } executable &&
-                !CodexDesktopManagedLauncher.HasExpectedExecutable(candidate, executable))
+            if (startedAt is null || startedAt < expectedStart) return CodexProcessRecoveryState.Unverified;
+            if (startedAt > expectedStart || candidate.HasExited) return CodexProcessRecoveryState.Exited;
+            if (executable is not null && !CodexDesktopManagedLauncher.HasExpectedExecutable(candidate, executable))
                 return CodexProcessRecoveryState.Unverified;
 
             runningProcess = candidate;
             candidate = null;
             return CodexProcessRecoveryState.Running;
         }
-        catch (ArgumentException)
-        {
-            return CodexProcessRecoveryState.Exited;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or UnauthorizedAccessException or NotSupportedException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or UnauthorizedAccessException or NotSupportedException)
         {
             return CodexProcessRecoveryState.Unverified;
         }

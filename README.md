@@ -4,7 +4,7 @@
 
 - Target framework: `net10.0`
 - Package ID: `Codex.RuntimeKit`
-- Package version: `0.1.0-preview.17`
+- Package version: `0.1.0-preview.19`
 - Dependencies: Esprima 3.0.6 and Tomlyn 2.10.1
 
 The library owns runtime discovery, the app-server transport, and Desktop app control. The host keeps account selection, credential storage, routing policy, application settings, UI, and application process registries.
@@ -116,11 +116,18 @@ The pool holds one managed backend lease on the workspace. Native workers use th
 | --- | --- |
 | Select the default for new chats | `ListProfiles`, `DefaultProfileId`, `SetDefaultProfile`. Allocation snapshots the selected connection and commits ownership before returning a native thread ID. |
 | Open an existing chat | `FindThreadOwner`, `RequestAsync("thread/read", ...)`, `RequestAsync("thread/resume", ...)`. Unknown ownership allows a native history read. Execution requires the complete saved binding. |
-| Select a composer view | Pass `contextThreadId` to an explicit profile read or call `SetDesktopThread` with the host's verified selection. Passing null restores the global view. Native picker integration supplies this context in a later UI stage. |
+| Select a composer view | Pass `contextThreadId` to an explicit profile read or call `SetDesktopThread` with the host's verified selection. Passing null restores the global view. The managed Desktop selector scopes requests to the active draft or owned chat. |
 | Read profile data or prepare an explicit chat | Pass `profileId` to the classified `RequestAsync` calls. `GetProfileFiles` exposes the canonical files for that connection. Global writes are refused. |
 | Send, steer, queue or stop | Call the classified native method with the thread ID and the installed protocol's turn ID where required. `GetExecution` reports the pinned profile revision, worker generation, native turn and managed execution ID. |
-| Move an idle conversation | `ProposeMigrationAsync` verifies a completed native boundary, model and context. `MigrateIdleThreadAsync` requires host authorization for the exact proposal, rechecks it, and makes a native fork with a new UUID and the original as its parent. |
+| Change the connection of an idle chat | After explicit user consent, `ReplaceIdleThreadConnectionAsync` verifies the admission revision, owner, native history, and stopped Goal. It prefers a verified native resume where possible. Otherwise it verifies a native continuation with `deferGoalContinuation`, archives the source, and durably publishes the successor under the same managed logical ID. The archived source remains available for recovery. |
+| Propose and inspect a transfer | `ProposeMigrationAsync` verifies the idle boundary, model, and saved context. `MigrateIdleThreadAsync` requires consent for the exact proposal and repeats those checks. `ReadThreadMigrationHistory` reports the source and destination native IDs and recorded outcome. |
 | Inspect or recover a worker | `GetRevision`, `GetWorkers`, `GetDesktopStatus`, `StopIdleProfileAsync` and `RecoverDisconnectedProfileAsync`. Recovery waits for owned process exit before new admission. Read native state before retrying an operation with an uncertain outcome. |
+
+An unchanged transcript does not establish model-context compatibility. A saved encrypted item, unverified external context reference, unrecognized rollout, or separate stored resource link whose access cannot be verified blocks the transfer. Embedded media requires verified support from the selected target model. The managed client resolves prior IDs to the current logical chat; independent native clients can still see the archived source. Migration does not replay inference, repeat tools, or start a paused Goal.
+
+After a same-thread replacement commits, the qualified Desktop connection receives the destination's confirmed model, effort and collaboration mode in its thread settings notification. Replies for an earlier owner generation cannot replace that view. The adapter does not replay a turn or replace a subsequent explicit composer selection.
+
+The managed default sets the execution route for new chats. Scoped native account RPC does not switch the Desktop host's official sign-in, profile, or quota display. The version-qualified usage adapter applies only to third-party API profiles.
 
 | Direction and methods | Scope and correlation |
 | --- | --- |
@@ -188,6 +195,7 @@ The repository pins .NET SDK `10.0.404` in `global.json`.
 dotnet restore Codex.RuntimeKit.slnx
 dotnet test Codex.RuntimeKit.slnx --configuration Release
 pwsh -NoProfile -File eng/quality/verify.ps1
+node --test tests/renderer/managed-profile-selector.test.cjs tests/renderer/managed-api-usage.test.cjs
 ```
 
-The test server is synthetic. Tests do not require a signed-in Codex session or an installed user runtime.
+The test server and the selector's DOM fixture are synthetic. Tests do not require a signed-in Codex session or an installed user runtime.

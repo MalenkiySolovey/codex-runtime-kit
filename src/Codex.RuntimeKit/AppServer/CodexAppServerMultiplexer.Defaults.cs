@@ -14,11 +14,11 @@ public sealed partial class CodexAppServerMultiplexer
 
     public async Task<CodexManagedDefaultsView> ReadManagedDefaultsAsync(Guid profileId, Guid? threadId, long admissionRevision,
         CancellationToken cancellationToken = default)
-        => await ReadManagedDefaultsAsync(profileId, threadId, admissionRevision, composer: false, cancellationToken)
+        => await ReadManagedDefaultsAsync(profileId, threadId, admissionRevision, desktop: null, cancellationToken)
             .ConfigureAwait(false);
 
-    internal async Task<CodexManagedDefaultsView> ReadManagedDefaultsAsync(Guid profileId, Guid? threadId, long admissionRevision,
-        bool composer, CancellationToken cancellationToken)
+    private async Task<CodexManagedDefaultsView> ReadManagedDefaultsAsync(Guid profileId, Guid? threadId, long admissionRevision,
+        DesktopDefaultsScope? desktop, CancellationToken cancellationToken)
     {
         var entry = GetProfile(profileId);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
@@ -26,10 +26,10 @@ public sealed partial class CodexAppServerMultiplexer
         await entry.Gate.WaitAsync(lifetime.Token).ConfigureAwait(false);
         try
         {
-            CheckPresentationScope(profileId, threadId, admissionRevision, composer);
+            CheckDefaultsScope(profileId, threadId, admissionRevision, desktop);
             var (revision, worker) = await OpenDefaultsProfileAsync(entry, lifetime.Token).ConfigureAwait(false);
             var models = await ReadDefaultsCatalogAsync(worker, lifetime.Token).ConfigureAwait(false);
-            CheckPresentationScope(profileId, threadId, admissionRevision, composer);
+            CheckDefaultsScope(profileId, threadId, admissionRevision, desktop);
             return new(profileId, threadId, admissionRevision, revision.SourceHash,
                 CodexProfileConfiguration.ReadModelSettings(_store.ReadEffectiveConfiguration(revision)), models);
         }
@@ -39,11 +39,11 @@ public sealed partial class CodexAppServerMultiplexer
     /// <summary>Applies the installed config/batchWrite shape to a separately verified connection scope.</summary>
     public async Task<JsonElement> WriteManagedDefaultsAsync(Guid profileId, Guid? threadId, long admissionRevision,
         JsonElement parameters, CancellationToken cancellationToken = default)
-        => await WriteManagedDefaultsAsync(profileId, threadId, admissionRevision, parameters, composer: false, cancellationToken)
+        => await WriteManagedDefaultsAsync(profileId, threadId, admissionRevision, parameters, desktop: null, cancellationToken)
             .ConfigureAwait(false);
 
     private async Task<JsonElement> WriteManagedDefaultsAsync(Guid profileId, Guid? threadId, long admissionRevision,
-        JsonElement parameters, bool composer, CancellationToken cancellationToken)
+        JsonElement parameters, DesktopDefaultsScope? desktop, CancellationToken cancellationToken)
     {
         var (sourceVersion, changes) = ParseDefaultsWrite(parameters);
         var entry = GetProfile(profileId);
@@ -52,7 +52,7 @@ public sealed partial class CodexAppServerMultiplexer
         await entry.Gate.WaitAsync(lifetime.Token).ConfigureAwait(false);
         try
         {
-            CheckPresentationScope(profileId, threadId, admissionRevision, composer);
+            CheckDefaultsScope(profileId, threadId, admissionRevision, desktop);
             var (revision, worker) = await OpenDefaultsProfileAsync(entry, lifetime.Token).ConfigureAwait(false);
             if (revision.SourceHash != sourceVersion)
                 throw new CodexMultiplexerException("The profile defaults changed. Reload them before saving.");
@@ -71,7 +71,7 @@ public sealed partial class CodexAppServerMultiplexer
             string version;
             lock (_selection)
             {
-                CheckPresentationScope(profileId, threadId, admissionRevision, composer);
+                CheckDefaultsScope(profileId, threadId, admissionRevision, desktop);
                 lifetime.Token.ThrowIfCancellationRequested();
                 version = CodexProfileDefaults.Write(files, sourceVersion, changes);
             }
@@ -81,39 +81,58 @@ public sealed partial class CodexAppServerMultiplexer
         finally { entry.Gate.Release(); }
     }
 
-    internal string IssueDefaultsTicket(Guid connection, CodexManagedDefaultsView view, bool composer)
+    internal async Task<(string Ticket, CodexManagedDefaultsView View)> OpenDesktopDefaultsAsync(Guid connection,
+        long admissionRevision, Guid profileId, Guid? threadId, string? draftId, bool composer, CancellationToken cancellationToken)
     {
+        DesktopDefaultsScope scope;
         lock (_selection)
         {
-            CheckPresentationScope(view.ProfileId, view.ThreadId, view.AdmissionRevision, composer);
-            if (Volatile.Read(ref _desktop) is not { Initialized: true } client || client.Id != connection)
-                throw new CodexMultiplexerException("The selected Desktop connection is no longer active.");
+            if (composer && _desktopDraftId != draftId || !composer && (threadId is not null || draftId is not null))
+                throw new CodexMultiplexerException("The profile view is no longer active.");
+            scope = new(connection, composer ? _desktopViewRevision : null);
+            CheckDefaultsScope(profileId, threadId, admissionRevision, scope);
+        }
+
+        var view = await ReadManagedDefaultsAsync(profileId, threadId, admissionRevision, scope, cancellationToken)
+            .ConfigureAwait(false);
+        lock (_selection)
+        {
+            CheckDefaultsScope(profileId, threadId, admissionRevision, scope);
+            cancellationToken.ThrowIfCancellationRequested();
             var now = DateTimeOffset.UtcNow;
             foreach (var key in _defaultsTickets.Where(pair => pair.Value.Expires <= now).Select(pair => pair.Key).ToArray())
                 _defaultsTickets.Remove(key);
             if (_defaultsTickets.Count >= 12) _defaultsTickets.Remove(_defaultsTickets.Keys.First());
             var ticket = Guid.NewGuid().ToString("N");
-            _defaultsTickets.Add(ticket, new(connection, view, composer, _desktopViewRevision, now.AddMinutes(2)));
-            return ticket;
+            _defaultsTickets.Add(ticket, new(scope, view, now.AddMinutes(2)));
+            return (ticket, view);
         }
     }
 
-    private async Task<JsonElement> ApplyDesktopDefaultsAsync(JsonElement parameters, CancellationToken token)
+    internal void DiscardDesktopDefaultsTicket(Guid connection, string ticket)
+    {
+        lock (_selection)
+            if (_defaultsTickets.TryGetValue(ticket, out var issued) && issued.Scope.Connection == connection)
+                _defaultsTickets.Remove(ticket);
+    }
+
+    private async Task<JsonElement> ApplyDesktopDefaultsAsync(Guid connection, JsonElement parameters, CancellationToken token)
     {
         DefaultsTicket saved;
         lock (_selection)
         {
             if (ReadString(parameters, "expectedVersion") is not { Length: 32 } ticket ||
-                !_defaultsTickets.Remove(ticket, out var issued) || issued.Expires <= DateTimeOffset.UtcNow ||
-                Volatile.Read(ref _desktop)?.Id != issued.Connection || issued.Composer && issued.ViewRevision != _desktopViewRevision)
+                !_defaultsTickets.TryGetValue(ticket, out var issued) || issued.Expires <= DateTimeOffset.UtcNow ||
+                issued.Scope.Connection != connection)
                 throw new CodexMultiplexerException("Open the scoped profile defaults control to save these settings.");
+            _defaultsTickets.Remove(ticket);
             saved = issued;
         }
         var request = PrepareParameters("config/batchWrite", parameters);
         request["expectedVersion"] = saved.View.SourceVersion;
         var view = saved.View;
         var result = await WriteManagedDefaultsAsync(view.ProfileId, view.ThreadId, view.AdmissionRevision,
-            JsonSerializer.SerializeToElement(request), saved.Composer, token).ConfigureAwait(false);
+            JsonSerializer.SerializeToElement(request), saved.Scope, token).ConfigureAwait(false);
         return JsonSerializer.SerializeToElement(new { result });
     }
 
@@ -137,21 +156,33 @@ public sealed partial class CodexAppServerMultiplexer
             maximumPages: 8).ConfigureAwait(false);
     }
 
-    private void CheckPresentationScope(Guid profileId, Guid? threadId, long admissionRevision, bool composer)
+    private void CheckPresentationScope(Guid profileId, Guid? threadId, long admissionRevision, bool composer, bool allowDisabled = false)
     {
         lock (_selection)
         {
             VerifyMembershipRevision(admissionRevision);
-            RequireEnabled(profileId);
+            if (!allowDisabled) RequireEnabled(profileId);
             if (composer && _desktopThread != threadId)
                 throw new CodexMultiplexerException("The active composer changed.");
-            var owner = threadId is { } id ? _bindings.Find(id)?.ProfileId : composer ? _desktopDraftProfile ?? _defaultProfile : _defaultProfile;
+            var owner = threadId is { } id ? FindThreadOwner(id)?.ProfileId : composer ? _desktopDraftProfile ?? _defaultProfile : _defaultProfile;
             if (owner != profileId)
                 throw new CodexMultiplexerException("The selected chat or default no longer owns this profile view.");
         }
     }
 
-    private sealed record DefaultsTicket(Guid Connection, CodexManagedDefaultsView View, bool Composer, long ViewRevision,
+    private void CheckDefaultsScope(Guid profileId, Guid? threadId, long admissionRevision, DesktopDefaultsScope? desktop)
+    {
+        lock (_selection)
+        {
+            if (desktop is { } scope && (!OwnsDesktopConnection(scope.Connection) ||
+                scope.ComposerRevision is { } revision && revision != _desktopViewRevision))
+                throw new CodexMultiplexerException("The profile view is no longer active.");
+            CheckPresentationScope(profileId, threadId, admissionRevision, desktop?.ComposerRevision is not null);
+        }
+    }
+
+    private readonly record struct DesktopDefaultsScope(Guid Connection, long? ComposerRevision);
+    private sealed record DefaultsTicket(DesktopDefaultsScope Scope, CodexManagedDefaultsView View,
         DateTimeOffset Expires);
 
     private static (string Version, Dictionary<string, string> Changes) ParseDefaultsWrite(JsonElement parameters)

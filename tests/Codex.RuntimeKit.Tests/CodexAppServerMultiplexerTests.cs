@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Codex.RuntimeKit.AppServer;
 using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Desktop.Usage;
 using Codex.RuntimeKit.Lifecycle;
 using Codex.RuntimeKit.Tests.TestSupport;
 using static Codex.RuntimeKit.AppServer.CodexMultiplexerProtocol;
@@ -14,6 +15,121 @@ namespace Codex.RuntimeKit.Tests;
 
 public sealed class CodexAppServerMultiplexerTests
 {
+    [Fact]
+    public async Task ColdApiUsageOnlyPreparesTheAdmittedDefaultAndNeverLaunchesAWorker()
+    {
+        await using var fixture = new Fixture(apiUsage: true);
+        var mux = fixture.Router;
+        var official = mux.DefaultProfileId;
+        await mux.RefreshDefaultApiUsageAsync(Guid.NewGuid(), mux.ReadAdmission().Revision, fixture.A, fixture.Token);
+        Assert.Null(mux.ReadDefaultApiUsageBinding());
+        Assert.Empty(fixture.Prepared);
+
+        await using var desktop = await fixture.OpenDesktopAsync();
+        await mux.WaitForDesktopAsync(fixture.Token);
+        var connection = Assert.IsType<Guid>(mux.GetDesktopStatus().ConnectionId);
+        Assert.Equal(official, Assert.Single(fixture.Prepared.Keys));
+        mux.SetDefaultProfile(fixture.A);
+        var start = mux.ReadAdmission();
+        Assert.Null(mux.ReadDefaultRevisionStatus());
+        await mux.RefreshDefaultApiUsageAsync(connection, start.Revision, fixture.B, fixture.Token);
+        Assert.False(fixture.Prepared.ContainsKey(fixture.B));
+        Assert.False(fixture.Prepared.ContainsKey(fixture.A));
+        await mux.RefreshDefaultApiUsageAsync(connection, start.Revision, fixture.A, fixture.Token);
+        var a = Assert.IsType<CodexDesktopApiUsageBinding>(mux.ReadDefaultApiUsageBinding());
+        Assert.Equal(new(connection, start.Revision, fixture.A, mux.GetRevision(fixture.A).Applied.RevisionId), a.Scope);
+        Assert.Equal(a.Scope.ConfigurationRevision, mux.ReadDefaultRevisionStatus()?.Applied.RevisionId);
+        Assert.Equal(fixture.A, a.CredentialReference);
+
+        mux.SetDefaultProfile(fixture.B);
+        var next = mux.ReadAdmission();
+        Assert.Null(mux.ReadDefaultRevisionStatus());
+        Assert.Null(mux.ReadDefaultApiUsageBinding());
+        await mux.RefreshDefaultApiUsageAsync(connection, start.Revision, fixture.B, fixture.Token);
+        Assert.False(fixture.Prepared.ContainsKey(fixture.B));
+        await mux.RefreshDefaultApiUsageAsync(connection, next.Revision, fixture.B, fixture.Token);
+        Assert.Equal(fixture.B, mux.ReadDefaultApiUsageBinding()?.Scope.ProfileId);
+        Assert.Equal(fixture.B, mux.ReadDefaultRevisionStatus()?.Applied.ProfileId);
+
+        mux.SetDefaultProfile(official);
+        await mux.RefreshDefaultApiUsageAsync(connection, mux.ReadAdmission().Revision, official, fixture.Token);
+        Assert.Null(mux.ReadDefaultApiUsageBinding());
+
+        mux.SetDefaultProfile(fixture.A);
+        Assert.NotEqual(a.Scope, mux.ReadDefaultApiUsageBinding()?.Scope);
+        var disabled = await mux.UpdateAdmissionAsync(mux.ReadAdmission().Revision,
+            fixture.Registrations.Select(entry => entry.ProfileId == fixture.A ? entry with { Enabled = false } : entry),
+            cancellationToken: fixture.Token);
+        Assert.Null(disabled.DefaultProfileId);
+        Assert.Null(mux.ReadDefaultRevisionStatus());
+        await mux.RefreshDefaultApiUsageAsync(connection, disabled.Revision, fixture.A, fixture.Token);
+        Assert.Null(mux.ReadDefaultApiUsageBinding());
+        Assert.Equal(official, Assert.Single(fixture.Processes.Keys));
+        Assert.Equal(official, Assert.Single(mux.GetWorkers()).ProfileId);
+        Assert.Equal(3, fixture.Prepared.Count);
+        Assert.All(fixture.Prepared.Values, count => Assert.Equal(1, count));
+    }
+
+    [Fact]
+    public async Task ColdApiUsageDoesNotPublishTheOldRevisionAfterAnInvalidChange()
+    {
+        await using var fixture = new Fixture(apiUsage: true);
+        var mux = fixture.Router;
+        var official = mux.DefaultProfileId;
+        await using var desktop = await fixture.OpenDesktopAsync();
+        await mux.WaitForDesktopAsync(fixture.Token);
+        var connection = Assert.IsType<Guid>(mux.GetDesktopStatus().ConnectionId);
+        mux.SetDefaultProfile(fixture.A);
+        var revision = mux.ReadAdmission().Revision;
+        await mux.RefreshDefaultApiUsageAsync(connection, revision, fixture.A, fixture.Token);
+        var initial = Assert.IsType<CodexDesktopApiUsageBinding>(mux.ReadDefaultApiUsageBinding());
+        var path = fixture.PreparedFiles[fixture.A].ConfigurationPath;
+        var source = await File.ReadAllTextAsync(path, fixture.Token);
+
+        await File.WriteAllTextAsync(path, source + "\nmodel = [", fixture.Token);
+        await mux.RefreshDefaultApiUsageAsync(connection, revision, fixture.A, fixture.Token);
+        Assert.Null(mux.ReadDefaultApiUsageBinding());
+        Assert.Equal(CodexProfileRevisionState.InvalidSource, mux.GetRevision(fixture.A).State);
+
+        await File.WriteAllTextAsync(path, source + "\n# new canonical revision\n", fixture.Token);
+        await mux.RefreshDefaultApiUsageAsync(connection, revision, fixture.A, fixture.Token);
+        var recovered = Assert.IsType<CodexDesktopApiUsageBinding>(mux.ReadDefaultApiUsageBinding());
+        Assert.NotEqual(initial.Scope.ConfigurationRevision, recovered.Scope.ConfigurationRevision);
+        Assert.Equal(initial.CredentialRevision, recovered.CredentialRevision);
+        Assert.Equal(official, Assert.Single(fixture.Processes.Keys));
+    }
+
+    [Fact]
+    public async Task DesktopReadinessWaitsForTheVerifiedFrontendWithoutPreparingWorkers()
+    {
+        await using var fixture = new Fixture();
+        using var abandoned = new CancellationTokenSource();
+        var ready = fixture.Router.WaitForDesktopAsync(fixture.Token);
+        var cancelledWait = fixture.Router.WaitForDesktopAsync(abandoned.Token);
+        Assert.False(ready.IsCompleted);
+        Assert.Empty(fixture.Prepared);
+
+        abandoned.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledWait);
+        Assert.False(ready.IsCompleted);
+
+        await using var desktop = await fixture.OpenDesktopAsync();
+        await ready;
+        Assert.True(fixture.Router.GetDesktopStatus().Initialized);
+    }
+
+    [Fact]
+    public async Task DisposingBeforeFrontendInitializationCancelsTheReadinessWait()
+    {
+        await using var fixture = new Fixture();
+        var ready = fixture.Router.WaitForDesktopAsync();
+        Assert.False(ready.IsCompleted);
+
+        await fixture.Router.DisposeAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ready.WaitAsync(fixture.Token));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -29,8 +145,11 @@ public sealed class CodexAppServerMultiplexerTests
         await using var desktop = await fixture.OpenDesktopAsync();
         var a = await desktop.StartThreadAsync();
         var connection = Assert.IsType<Guid>(fixture.Router.GetDesktopStatus().ConnectionId);
-        fixture.Router.SetDesktopComposer(connection, initial.Revision, null, fixture.B);
-        var b = await desktop.StartThreadAsync();
+        fixture.Router.RequireDesktopDraftStarts();
+        var draft = Guid.NewGuid().ToString("D");
+        fixture.Router.SetDesktopComposer(connection, initial.Revision, null, fixture.B, draft);
+        var b = await desktop.StartThreadAsync(DraftParameters(draft,
+            fixture.Router.IssueDesktopDraftStart(connection, initial.Revision, draft, fixture.B)!));
         Assert.Equal(fixture.B, fixture.Router.FindThreadOwner(b)?.ProfileId);
         await desktop.CallAsync("turn/start", new { threadId = a });
         await desktop.CallAsync("turn/start", new { threadId = b });
@@ -60,6 +179,191 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Equal(2, fixture.Processes.Count);
         Assert.Equal(2, fixture.Prepared.Count);
     }
+
+    [Fact]
+    public async Task DesktopStartOwnsItsDraftRatherThanTheNextComposerAndCannotReplay()
+    {
+        await using var fixture = new Fixture();
+        fixture.Router.RequireDesktopDraftStarts();
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var connection = Assert.IsType<Guid>(fixture.Router.GetDesktopStatus().ConnectionId);
+        var revision = fixture.Router.ReadAdmission().Revision;
+        var pinned = Guid.NewGuid().ToString("D");
+        var following = Guid.NewGuid().ToString("D");
+        fixture.Router.SetDesktopComposer(connection, revision, null, fixture.B, pinned);
+        Assert.Null(fixture.Router.IssueDesktopDraftStart(connection, revision, following, fixture.B));
+        var firstGrant = Assert.IsType<string>(fixture.Router.IssueDesktopDraftStart(connection, revision, pinned, fixture.B));
+        fixture.Router.SetDesktopComposer(connection, revision, null, null, following);
+        var secondGrant = Assert.IsType<string>(fixture.Router.IssueDesktopDraftStart(connection, revision, following, null));
+
+        Assert.Null(await desktop.TryCallAsync("thread/start", new { }));
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(following, firstGrant)));
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(pinned, Guid.NewGuid().ToString("N"))));
+        Assert.DoesNotContain(fixture.B, fixture.Prepared.Keys);
+        Assert.Empty(fixture.Threads);
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() => fixture.Router.RequestAsync("thread/start",
+            JsonSerializer.SerializeToElement(DraftParameters(pinned, firstGrant)), profileId: fixture.B, cancellationToken: fixture.Token));
+
+        var chatB = await desktop.StartThreadAsync(DraftParameters(pinned, firstGrant));
+        var chatA = await desktop.StartThreadAsync(DraftParameters(following, secondGrant));
+        Assert.Equal(fixture.B, fixture.Router.FindThreadOwner(chatB)?.ProfileId);
+        Assert.Equal(fixture.A, fixture.Router.FindThreadOwner(chatA)?.ProfileId);
+        Assert.Equal("medium", ReadString(Property(Assert.Single(fixture.Processes[fixture.B].ThreadStarts), "config"), "model_reasoning_effort"));
+        Assert.Equal(JsonValueKind.Undefined,
+            Property(Property(Assert.Single(fixture.Processes[fixture.B].ThreadStarts), "config"),
+                CodexAppServerMultiplexer.DesktopDraftStartField).ValueKind);
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(pinned, firstGrant)));
+        Assert.Equal(2, fixture.Threads.Count);
+    }
+
+    [Fact]
+    public async Task DesktopStartRejectsOldSelectionAfterRepinDefaultOrMembershipChange()
+    {
+        await using var fixture = new Fixture();
+        fixture.Router.RequireDesktopDraftStarts();
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var connection = Assert.IsType<Guid>(fixture.Router.GetDesktopStatus().ConnectionId);
+        var revision = fixture.Router.ReadAdmission().Revision;
+        var draft = Guid.NewGuid().ToString("D");
+        fixture.Router.SetDesktopComposer(connection, revision, null, fixture.B, draft);
+        var old = Assert.IsType<string>(fixture.Router.IssueDesktopDraftStart(connection, revision, draft, fixture.B));
+        fixture.Router.SetDesktopComposer(connection, revision, null, null, draft);
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, old)));
+        old = Assert.IsType<string>(fixture.Router.IssueDesktopDraftStart(connection, revision, draft, null));
+        fixture.Router.SetDefaultProfile(fixture.B, revision, null);
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, old)));
+        revision = fixture.Router.ReadAdmission().Revision;
+        var fresh = Assert.IsType<string>(fixture.Router.IssueDesktopDraftStart(connection, revision, draft, null));
+        await fixture.Router.UpdateAdmissionAsync(revision,
+            fixture.Registrations.Select(entry => entry.ProfileId == fixture.B ? entry with { Enabled = false } : entry),
+            cancellationToken: fixture.Token);
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, fresh)));
+        Assert.DoesNotContain(fixture.B, fixture.Prepared.Keys);
+        Assert.Empty(fixture.Threads);
+    }
+
+    [Fact]
+    public async Task RepinningAnUnsentDesktopDraftPreservesItsFirstTurnInputAndCreatesOnlyOneThread()
+    {
+        await using var fixture = new Fixture();
+        var router = fixture.Router;
+        router.RequireDesktopDraftStarts();
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var connection = Assert.IsType<Guid>(router.GetDesktopStatus().ConnectionId);
+        var revision = router.ReadAdmission().Revision;
+        var draft = Guid.NewGuid().ToString("D");
+        var image = Path.Combine(fixture.Project, "synthetic-attachment.png");
+        File.WriteAllBytes(image, Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/zekAAAAASUVORK5CYII="));
+        var input = new object[]
+        {
+            new { type = "text", text = "Use the attached synthetic image.", text_elements = Array.Empty<object>() },
+            new { type = "localImage", path = image },
+        };
+
+        router.SetDesktopComposer(connection, revision, null, null, draft);
+        var old = Assert.IsType<string>(router.IssueDesktopDraftStart(connection, revision, draft, null));
+        router.SetDesktopComposer(connection, revision, null, fixture.B, draft);
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, old)));
+        Assert.Empty(fixture.Threads);
+        Assert.DoesNotContain(fixture.B, fixture.Prepared.Keys);
+
+        var current = Assert.IsType<string>(router.IssueDesktopDraftStart(connection, revision, draft, fixture.B));
+        var thread = await desktop.StartThreadAsync(DraftParameters(draft, current));
+        await desktop.CallAsync("turn/start", new { threadId = thread, input });
+        Assert.Equal(fixture.B, router.FindThreadOwner(thread)?.ProfileId);
+        Assert.Equal(fixture.B, router.GetExecution(thread)?.ProfileId);
+        Assert.Empty(fixture.Processes[fixture.A].ThreadStarts);
+        Assert.Empty(fixture.Processes[fixture.A].TurnStarts);
+        Assert.Single(fixture.Processes[fixture.B].ThreadStarts);
+        var delivered = Assert.Single(fixture.Processes[fixture.B].TurnStarts);
+        Assert.Equal(thread, ReadThreadId(delivered));
+        Assert.True(JsonElement.DeepEquals(JsonSerializer.SerializeToElement(input), Property(delivered, "input")));
+
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, current)));
+        var list = await desktop.CallAsync("thread/list", new { limit = 20 });
+        Assert.Equal(thread, Assert.Single(list.GetProperty("data").EnumerateArray()).GetProperty("id").GetGuid());
+    }
+
+    [Fact]
+    public async Task ARevisitedDisabledDraftStaysPinnedWithoutStartingWorkUntilExplicitlyChanged()
+    {
+        await using var fixture = new Fixture();
+        var router = fixture.Router;
+        router.RequireDesktopDraftStarts();
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var connection = Assert.IsType<Guid>(router.GetDesktopStatus().ConnectionId);
+        var revision = router.ReadAdmission().Revision;
+        var draft = Guid.NewGuid().ToString("D");
+        router.SetDesktopComposer(connection, revision, null, fixture.B, draft);
+        var old = Assert.IsType<string>(router.IssueDesktopDraftStart(connection, revision, draft, fixture.B));
+        router.SetDesktopComposer(connection, revision, null, null, Guid.NewGuid().ToString("D"));
+
+        var disabled = await router.UpdateAdmissionAsync(revision, fixture.Registrations.Select(entry =>
+            entry.ProfileId == fixture.B ? entry with { Enabled = false } : entry), cancellationToken: fixture.Token);
+        Assert.Throws<CodexMultiplexerException>(() => router.SetDesktopComposer(connection, disabled.Revision, null, fixture.B, draft));
+        router.SetDesktopComposer(connection, disabled.Revision, null, fixture.B, draft, restoreDraftPin: true);
+        Assert.Null(router.IssueDesktopDraftStart(connection, disabled.Revision, draft, fixture.B));
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, old)));
+        Assert.Null(await desktop.TryCallAsync("thread/start", new { }));
+        Assert.Null(await desktop.TryCallAsync("model/list", new { }));
+        Assert.Empty(fixture.Processes[fixture.A].ThreadStarts);
+        Assert.DoesNotContain("model/list", fixture.Processes[fixture.A].Methods);
+        Assert.DoesNotContain(fixture.B, fixture.Prepared.Keys);
+
+        router.SetDesktopComposer(connection, disabled.Revision, null, null, draft);
+        var followingDefault = Assert.IsType<string>(router.IssueDesktopDraftStart(connection, disabled.Revision, draft, null));
+        var thread = await desktop.StartThreadAsync(DraftParameters(draft, followingDefault));
+        Assert.Equal(fixture.A, router.FindThreadOwner(thread)?.ProfileId);
+        Assert.Single(fixture.Threads);
+    }
+
+    [Fact]
+    public async Task LateRendererDetachCannotClearTheCurrentComposerOrUseAnOldDraftGrant()
+    {
+        await using var fixture = new Fixture();
+        var router = fixture.Router;
+        router.RequireDesktopDraftStarts();
+        var revision = router.ReadAdmission().Revision;
+        var draft = Guid.NewGuid().ToString("D");
+        Guid previousConnection;
+        string previousTicket;
+        await using (var first = await fixture.OpenDesktopAsync())
+        {
+            previousConnection = Assert.IsType<Guid>(router.GetDesktopStatus().ConnectionId);
+            router.SetDesktopComposer(previousConnection, revision, null, null, draft);
+            previousTicket = Assert.IsType<string>(router.IssueDesktopDraftStart(previousConnection, revision, draft, null));
+        }
+        await fixture.WaitForDesktopDisconnectAsync();
+
+        await using var current = await fixture.OpenDesktopAsync();
+        var connection = Assert.IsType<Guid>(router.GetDesktopStatus().ConnectionId);
+        Assert.NotEqual(previousConnection, connection);
+        router.SetDesktopComposer(connection, revision, null, fixture.B, draft);
+        var ticket = Assert.IsType<string>(router.IssueDesktopDraftStart(connection, revision, draft, fixture.B));
+        router.DetachDesktopComposer(previousConnection);
+        Assert.Equal(ticket, router.IssueDesktopDraftStart(connection, revision, draft, fixture.B));
+        Assert.Null(await current.TryCallAsync("thread/start", DraftParameters(draft, previousTicket)));
+        var thread = await current.StartThreadAsync(DraftParameters(draft, ticket));
+        Assert.Equal(fixture.B, router.FindThreadOwner(thread)?.ProfileId);
+
+        var nextDraft = Guid.NewGuid().ToString("D");
+        router.SetDesktopComposer(connection, revision, null, fixture.B, nextDraft);
+        var revoked = Assert.IsType<string>(router.IssueDesktopDraftStart(connection, revision, nextDraft, fixture.B));
+        router.DetachDesktopComposer(connection);
+        Assert.Null(router.IssueDesktopDraftStart(connection, revision, nextDraft, fixture.B));
+        Assert.Null(await current.TryCallAsync("thread/start", DraftParameters(nextDraft, revoked)));
+        Assert.Single(fixture.Threads);
+    }
+
+    private static object DraftParameters(string draftId, string ticket) => new
+    {
+        config = new Dictionary<string, object>
+        {
+            [CodexAppServerMultiplexer.DesktopDraftStartField] = new { draftId, ticket },
+            ["model_reasoning_effort"] = "medium",
+        },
+    };
 
     [Fact]
     public async Task DefaultChangesKeepExecutionAndCollidingApprovalsWithTheirOriginalWorkers()
@@ -113,6 +417,49 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Fact]
+    public async Task ReconnectedDesktopCannotAnswerAnOldApprovalOrRouteItToAnotherWorker()
+    {
+        await using var fixture = new Fixture();
+        const string turn = "same-native-turn-id";
+        Guid a;
+        JsonElement staleId;
+        await using (var previous = await fixture.OpenDesktopAsync())
+        {
+            a = await previous.StartThreadAsync();
+            await previous.CallAsync("turn/start", new { threadId = a });
+            await fixture.Processes[fixture.A].ApprovalAsync(a, turn);
+            var offer = await previous.ReadAsync(frame => ReadString(frame, "method") == "item/commandExecution/requestApproval");
+            staleId = offer.GetProperty("id");
+        }
+        await fixture.WaitForDesktopDisconnectAsync();
+        var left = fixture.Processes[fixture.A];
+        var rejected = await left.ApprovalReplies.Reader.ReadAsync(fixture.Token);
+        Assert.Equal(0, rejected.GetProperty("id").GetInt32());
+        Assert.Contains("Desktop disconnected", rejected.GetProperty("error").GetProperty("message").GetString());
+
+        await using var current = await fixture.OpenDesktopAsync();
+        fixture.Router.SetDefaultProfile(fixture.B);
+        var b = await current.StartThreadAsync();
+        await current.CallAsync("turn/start", new { threadId = b });
+        var right = fixture.Processes[fixture.B];
+        await right.ApprovalAsync(b, turn);
+        var fresh = await current.ReadAsync(frame => ReadString(frame, "method") == "item/commandExecution/requestApproval");
+        var freshId = fresh.GetProperty("id");
+        Assert.NotEqual(staleId.GetString(), freshId.GetString());
+
+        await current.SendAsync(new { id = staleId, result = new { decision = "accept" } });
+        await current.SendAsync(new { id = freshId, result = new { decision = "decline" } });
+        var reply = await right.ApprovalReplies.Reader.ReadAsync(fixture.Token);
+        Assert.Equal(0, reply.GetProperty("id").GetInt32());
+        Assert.Equal("decline", reply.GetProperty("result").GetProperty("decision").GetString());
+        Assert.False(left.ApprovalReplies.Reader.TryRead(out _));
+        Assert.Equal(fixture.A, fixture.Router.FindThreadOwner(a)?.ProfileId);
+        Assert.Equal(fixture.B, fixture.Router.FindThreadOwner(b)?.ProfileId);
+        var list = await current.CallAsync("thread/list", new { limit = 20 });
+        Assert.Equal(new[] { a, b }.Order(), list.GetProperty("data").EnumerateArray().Select(row => row.GetProperty("id").GetGuid()).Order());
+    }
+
+    [Fact]
     public async Task UnboundHistoryIsReadOnlyAndAClosedWorkerCannotSpendUnderAnotherProfile()
     {
         await using var fixture = new Fixture();
@@ -134,6 +481,170 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.DoesNotContain("turn/start", fixture.Processes[fixture.B].Methods);
         Assert.Single(left.Methods, method => method == "turn/start");
         Assert.Equal(fixture.A, fixture.Router.FindThreadOwner(thread)?.ProfileId);
+    }
+
+    [Fact]
+    public async Task ProfileFoldersKeepDefaultThreadAndDraftScopesSeparateWithoutOpeningTheWorker()
+    {
+        await using var fixture = new Fixture(apiUsage: true);
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var router = fixture.Router;
+        router.SetDefaultProfile(fixture.A);
+        var thread = await desktop.StartThreadAsync();
+        var connection = Assert.IsType<Guid>(router.GetDesktopStatus().ConnectionId);
+        var oldRevision = router.ReadAdmission().Revision;
+        router.SetDefaultProfile(fixture.B);
+        var revision = router.ReadAdmission().Revision;
+        router.SetDesktopComposer(connection, revision, thread, null);
+
+        var defaultFiles = router.GetDesktopProfileFiles(connection, revision, fixture.B, null, null, composer: false);
+        var ownerFiles = router.GetDesktopProfileFiles(connection, revision, fixture.A, thread, null, composer: true);
+        Assert.Equal(fixture.B, defaultFiles.ProfileId);
+        Assert.Equal(fixture.A, ownerFiles.ProfileId);
+        Assert.Equal(fixture.Registrations.Single(entry => entry.ProfileId == fixture.B).Files!.DirectoryPath, defaultFiles.DirectoryPath);
+        Assert.Equal(fixture.Registrations.Single(entry => entry.ProfileId == fixture.A).Files!.DirectoryPath, ownerFiles.DirectoryPath);
+        Assert.NotEqual(defaultFiles.DirectoryPath, ownerFiles.DirectoryPath);
+        Assert.False(fixture.Prepared.ContainsKey(fixture.B));
+        Assert.False(fixture.Processes.ContainsKey(fixture.B));
+        Assert.Throws<CodexMultiplexerException>(() => router.GetDesktopProfileFiles(connection, oldRevision, fixture.A, null, null, composer: false));
+        Assert.Throws<CodexMultiplexerException>(() => router.GetDesktopProfileFiles(connection, revision, fixture.A, null, null, composer: false));
+        Assert.Throws<CodexMultiplexerException>(() => router.GetDesktopProfileFiles(connection, revision, fixture.B, thread, null, composer: true));
+        Assert.Throws<CodexMultiplexerException>(() => router.GetDesktopProfileFiles(Guid.NewGuid(), revision, fixture.B, null, null, composer: false));
+
+        var previousDraft = Guid.NewGuid().ToString("D");
+        var currentDraft = Guid.NewGuid().ToString("D");
+        router.SetDesktopComposer(connection, revision, null, fixture.A, previousDraft);
+        router.SetDesktopComposer(connection, revision, null, fixture.A, currentDraft);
+        Assert.Equal(fixture.A, router.GetDesktopProfileFiles(connection, revision, fixture.A, null, currentDraft, composer: true).ProfileId);
+        Assert.Throws<CodexMultiplexerException>(() => router.GetDesktopProfileFiles(connection, revision, fixture.A, null, previousDraft, composer: true));
+        Assert.Throws<CodexMultiplexerException>(() => router.GetDesktopProfileFiles(connection, revision, fixture.A, thread, null, composer: true));
+
+        var disabled = await router.UpdateAdmissionAsync(revision, fixture.Registrations.Select(entry =>
+            entry.ProfileId == fixture.A ? entry with { Enabled = false } : entry), cancellationToken: fixture.Token);
+        router.SetDesktopComposer(connection, disabled.Revision, thread, null);
+        Assert.Equal(fixture.A, router.GetDesktopProfileFiles(connection, disabled.Revision, fixture.A, thread, null, composer: true).ProfileId);
+    }
+
+    [Fact]
+    public async Task DesktopDefaultsValidateTheSelectedCatalogAndRejectStaleOrExternalChanges()
+    {
+        await using var fixture = new Fixture(withDefaults: true);
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var chat = await desktop.StartThreadAsync();
+        await desktop.CallAsync("turn/start", new { threadId = chat });
+        var accepted = Assert.IsType<CodexMultiplexerExecutionStatus>(fixture.Router.GetExecution(chat));
+        fixture.Router.SetDefaultProfile(fixture.B);
+
+        var connection = Assert.IsType<Guid>(fixture.Router.GetDesktopStatus().ConnectionId);
+        Task<(string Ticket, CodexManagedDefaultsView View)> CurrentAsync() => fixture.Router.OpenDesktopDefaultsAsync(connection,
+            fixture.Router.ReadAdmission().Revision, fixture.B, null, null, composer: false, fixture.Token);
+        Task<JsonElement?> WriteAsync(string ticket, string key, string value, string? path = null) =>
+            desktop.TryCallAsync("config/batchWrite", new
+            {
+                expectedVersion = ticket,
+                filePath = path,
+                edits = new[] { new { keyPath = key, value, mergeStrategy = "upsert" } },
+            });
+
+        var (invalidModel, view) = await CurrentAsync();
+        var source = fixture.PreparedFiles[fixture.A].ConfigurationPath;
+        var target = fixture.PreparedFiles[fixture.B].ConfigurationPath;
+        var originalSource = await File.ReadAllBytesAsync(source, fixture.Token);
+        var originalTarget = await File.ReadAllBytesAsync(target, fixture.Token);
+        var model = Assert.Single(view.Models);
+        Assert.Equal("default-fixture", model.Model);
+        Assert.Equal("medium", view.Settings.ReasoningEffort);
+        Assert.Equal(new[] { "medium", "max" }, model.Efforts.Select(option => option.Effort));
+
+        Assert.Null(await WriteAsync(invalidModel, "model", "not-in-native-catalog"));
+        Assert.Null(await WriteAsync(invalidModel, "model_reasoning_effort", "max"));
+        Assert.Null(await WriteAsync((await CurrentAsync()).Ticket, "model_reasoning_effort", "max", source));
+        Assert.Null(await WriteAsync((await CurrentAsync()).Ticket, "approval_policy", "never"));
+        var discarded = (await CurrentAsync()).Ticket;
+        fixture.Router.DiscardDesktopDefaultsTicket(connection, discarded);
+        Assert.Null(await WriteAsync(discarded, "model_reasoning_effort", "max"));
+        Assert.Equal(originalTarget, await File.ReadAllBytesAsync(target, fixture.Token));
+
+        var priorDefault = (await CurrentAsync()).Ticket;
+        fixture.Router.SetDefaultProfile(fixture.A);
+        fixture.Router.SetDefaultProfile(fixture.B);
+        Assert.Null(await WriteAsync(priorDefault, "model_reasoning_effort", "max"));
+
+        var beforeExternalEdit = (await CurrentAsync()).Ticket;
+        await File.AppendAllTextAsync(target, "# another process edited this profile\n", fixture.Token);
+        var external = await File.ReadAllBytesAsync(target, fixture.Token);
+        Assert.Null(await WriteAsync(beforeExternalEdit, "model_reasoning_effort", "max"));
+        Assert.Equal(external, await File.ReadAllBytesAsync(target, fixture.Token));
+
+        var saved = await WriteAsync((await CurrentAsync()).Ticket, "model_reasoning_effort", "max");
+        Assert.Equal("ok", ReadString(Assert.IsType<JsonElement>(saved), "status"));
+        var contents = await File.ReadAllTextAsync(target, fixture.Token);
+        Assert.Contains("# another process edited this profile", contents);
+        Assert.Equal("max", CodexProfileConfiguration.ReadModelSettings(contents).ReasoningEffort);
+        Assert.Equal(originalSource, await File.ReadAllBytesAsync(source, fixture.Token));
+        Assert.Equal(accepted, fixture.Router.GetExecution(chat));
+        Assert.All(fixture.Processes.Values, process => Assert.DoesNotContain("config/batchWrite", process.Methods));
+    }
+
+    [Fact]
+    public async Task DesktopDefaultsCannotGrantAComposerThatChangedWhileTheCatalogWasLoading()
+    {
+        await using var fixture = new Fixture(withDefaults: true);
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var router = fixture.Router;
+        var connection = Assert.IsType<Guid>(router.GetDesktopStatus().ConnectionId);
+        var revision = router.ReadAdmission().Revision;
+        var originalDraft = Guid.NewGuid().ToString("D");
+        var otherDraft = Guid.NewGuid().ToString("D");
+        router.SetDesktopComposer(connection, revision, null, null, originalDraft);
+        var worker = fixture.Processes[fixture.A];
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() => router.OpenDesktopDefaultsAsync(connection, revision,
+            fixture.A, null, otherDraft, composer: true, fixture.Token));
+        Assert.DoesNotContain("model/list", worker.Methods);
+
+        worker.BlockCatalog = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var load = router.OpenDesktopDefaultsAsync(connection, revision, fixture.A, null, originalDraft,
+            composer: true, fixture.Token);
+        try
+        {
+            await worker.CatalogReceived.Task.WaitAsync(fixture.Token);
+            router.SetDesktopComposer(connection, revision, null, null, otherDraft);
+            router.SetDesktopComposer(connection, revision, null, null, originalDraft);
+        }
+        finally { worker.BlockCatalog.TrySetResult(); }
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() => load);
+    }
+
+    [Fact]
+    public async Task DesktopDefaultsCannotWriteAfterNavigatingToAnotherDraftOfTheSameProfile()
+    {
+        await using var fixture = new Fixture(withDefaults: true);
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var router = fixture.Router;
+        var connection = Assert.IsType<Guid>(router.GetDesktopStatus().ConnectionId);
+        var revision = router.ReadAdmission().Revision;
+        var originalDraft = Guid.NewGuid().ToString("D");
+        router.SetDesktopComposer(connection, revision, null, null, originalDraft);
+        var (ticket, _) = await router.OpenDesktopDefaultsAsync(connection, revision, fixture.A, null, originalDraft,
+            composer: true, fixture.Token);
+        var path = fixture.PreparedFiles[fixture.A].ConfigurationPath;
+        var before = await File.ReadAllBytesAsync(path, fixture.Token);
+        var worker = fixture.Processes[fixture.A];
+        worker.CatalogReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        worker.BlockCatalog = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var write = desktop.TryCallAsync("config/batchWrite", new
+        {
+            expectedVersion = ticket,
+            edits = new[] { new { keyPath = "model_reasoning_effort", value = "max", mergeStrategy = "upsert" } },
+        });
+        try
+        {
+            await worker.CatalogReceived.Task.WaitAsync(fixture.Token);
+            router.SetDesktopComposer(connection, revision, null, null, Guid.NewGuid().ToString("D"));
+        }
+        finally { worker.BlockCatalog.TrySetResult(); }
+        Assert.Null(await write);
+        Assert.Equal(before, await File.ReadAllBytesAsync(path, fixture.Token));
     }
 
     [Fact]
@@ -181,6 +692,39 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Fact]
+    public async Task LateCatalogFromAnotherAccountWithSameProviderIsNotPublishedToTheNewChat()
+    {
+        await using var fixture = new Fixture();
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var a = await desktop.StartThreadAsync();
+        fixture.Router.SetDefaultProfile(fixture.B);
+        var b = await desktop.StartThreadAsync();
+        var admission = fixture.Router.ReadAdmission().Revision;
+        var connection = Assert.IsType<Guid>(fixture.Router.GetDesktopStatus().ConnectionId);
+        var left = fixture.Processes[fixture.A];
+        var right = fixture.Processes[fixture.B];
+
+        fixture.Router.SetDesktopComposer(connection, admission, a, null);
+        left.BlockCatalog = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var request = new { modelProvider = "openai", limit = 1 };
+        var pendingA = desktop.TryCallAsync("model/list", request);
+        try
+        {
+            await left.CatalogReceived.Task.WaitAsync(fixture.Token);
+            Assert.DoesNotContain("model/list", right.Methods);
+            fixture.Router.SetDesktopComposer(connection, admission, b, null);
+        }
+        finally { left.BlockCatalog.TrySetResult(); }
+
+        Assert.Null(await pendingA);
+        var current = await desktop.CallAsync("model/list", request);
+        Assert.Equal(JsonValueKind.String, current.GetProperty("nextCursor").ValueKind);
+        Assert.Single(left.Methods, method => method == "model/list");
+        Assert.Single(right.Methods, method => method == "model/list");
+        Assert.Equal(fixture.B, fixture.Router.DefaultProfileId);
+    }
+
+    [Fact]
     public async Task GatewayReadinessUsesTheSelectedWorkerAndRejectsOtherProvidersAndLogin()
     {
         await using var fixture = new Fixture();
@@ -207,6 +751,111 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Single(right.Methods, method => method == "account/gatewayOAuth/read");
         Assert.DoesNotContain(left.Methods.Concat(right.Methods), method => method is "account/gatewayOAuth/login" or "account/gatewayOAuth/cancel");
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LateAccountReplyIsRefusedEvenWhenTheDefaultReturnsToTheSameWorker(bool returnToA)
+    {
+        await using var fixture = new Fixture(officialProfiles: true);
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var source = await desktop.StartThreadAsync();
+        fixture.Router.SetDesktopThread(source);
+        var left = fixture.Processes[fixture.A];
+        left.BlockRate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var late = desktop.TryCallAsync("account/rateLimits/read", new { });
+        try
+        {
+            await left.RateReceived.Task.WaitAsync(fixture.Token);
+            fixture.Router.SetDefaultProfile(fixture.B);
+            if (returnToA) fixture.Router.SetDefaultProfile(fixture.A);
+        }
+        finally { left.BlockRate.TrySetResult(); }
+
+        Assert.Null(await late);
+        var account = await desktop.CallAsync("account/read", new { refreshToken = true });
+        var expected = returnToA ? fixture.A : fixture.B;
+        Assert.Equal(expected.ToString("D"), ReadString(Property(account, "account"), "email"));
+        var auth = await desktop.CallAsync("getAuthStatus", new { includeToken = true, refreshToken = true });
+        Assert.Equal("chatgptAuthTokens", ReadString(auth, "authMethod"));
+        Assert.False(auth.TryGetProperty("authToken", out _));
+        var receivedAuth = Assert.Single(fixture.Processes[expected].AuthParameters);
+        Assert.False(receivedAuth.GetProperty("includeToken").GetBoolean());
+        Assert.False(receivedAuth.GetProperty("refreshToken").GetBoolean());
+        Assert.Equal(fixture.A, fixture.Router.FindThreadOwner(source)!.ProfileId);
+    }
+
+    [Fact]
+    public async Task OnlyCurrentOfficialWorkerPublishesVerifiedAccountNotifications()
+    {
+        await using var fixture = new Fixture(extraProfiles: 1, officialProfiles: true);
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var source = await desktop.StartThreadAsync();
+        fixture.Router.SetDesktopThread(source);
+        var api = fixture.Registrations[2].ProfileId;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(fixture.Token);
+        async Task<NativeFixture> WorkerFor(Guid id)
+        {
+            _ = await fixture.Router.RequestAsync("account/read", profileId: id, cancellationToken: timeout.Token);
+            return fixture.Processes[id];
+        }
+        var left = fixture.Processes[fixture.A];
+        var right = await WorkerFor(fixture.B);
+        await right.EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 73 } } });
+        _ = await WorkerFor(fixture.B); // Drain the preceding notification while B is not default.
+        await left.EmitAsync("account/login/completed", new { success = true });
+        await left.EmitAsync("account/updated", new { authMode = "chatgptAuthTokens", planType = "plus", accessToken = "fixture" });
+        await left.EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 17, token = "fixture" } } });
+        await left.EmitAsync("account/updated", new { authMode = "chatgptAuthTokens", planType = "plus" });
+        await left.EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 17 } } });
+        _ = await WorkerFor(fixture.A);
+
+        var update = await desktop.ReadAsync(frame => ReadString(frame, "method") == "account/updated");
+        Assert.False(Property(update, "params").TryGetProperty("accessToken", out _));
+        Assert.Equal(17, LimitPercent(await desktop.ReadAsync(frame => ReadString(frame, "method") == "account/rateLimits/updated")));
+        Assert.Empty(desktop.Buffered);
+
+        fixture.Router.SetDefaultProfile(api);
+        var apiWorker = await WorkerFor(api);
+        await apiWorker.EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 44 } } });
+        _ = await WorkerFor(api);
+        fixture.Router.SetDefaultProfile(fixture.B);
+        right = await WorkerFor(fixture.B);
+        await right.EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 73 } } });
+        Assert.Equal(73, LimitPercent(await desktop.ReadAsync(frame => ReadString(frame, "method") == "account/rateLimits/updated")));
+        Assert.Empty(desktop.Buffered);
+        Assert.Equal(fixture.A, fixture.Router.FindThreadOwner(source)!.ProfileId);
+    }
+
+    [Fact]
+    public async Task OutboundAccountNotificationIsRecheckedAfterWaitingBehindThreadTraffic()
+    {
+        await using var fixture = new Fixture(officialProfiles: true);
+        var stall = new SendBarrier();
+        await using var desktop = await fixture.OpenDesktopAsync(stall);
+        var thread = await desktop.StartThreadAsync();
+        var left = fixture.Processes[fixture.A];
+        stall.Arm();
+        try
+        {
+            await left.EmitAsync("thread/name/updated", new { threadId = thread, threadName = "held" });
+            await stall.Reached.Task.WaitAsync(fixture.Token);
+            await left.EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 17 } } });
+            // Same worker transport: completing this response proves that its earlier event was handled.
+            _ = await fixture.Router.RequestAsync("account/read", profileId: fixture.A, cancellationToken: fixture.Token);
+            fixture.Router.SetDefaultProfile(fixture.B);
+        }
+        finally { stall.Release.TrySetResult(); }
+
+        _ = await desktop.ReadAsync(frame => ReadString(frame, "method") == "thread/name/updated");
+        _ = await desktop.CallAsync("account/read", new { });
+        await fixture.Processes[fixture.B].EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 73 } } });
+        Assert.Equal(73, LimitPercent(await desktop.ReadAsync(frame => ReadString(frame, "method") == "account/rateLimits/updated")));
+        Assert.Empty(desktop.Buffered);
+    }
+
+    private static int LimitPercent(JsonElement notification) => notification.GetProperty("params").GetProperty("rateLimits")
+        .GetProperty("primary").GetProperty("usedPercent").GetInt32();
 
     [Fact]
     public async Task LoadedThreadPagesUseNativeIdsAcrossWorkers()
@@ -235,43 +884,87 @@ public sealed class CodexAppServerMultiplexerTests
         public ConcurrentDictionary<Guid, Guid> Threads { get; } = [];
         public ConcurrentDictionary<Guid, NativeFixture> Processes { get; } = [];
         public ConcurrentDictionary<Guid, int> Prepared { get; } = [];
+        public ConcurrentDictionary<Guid, CodexProfileFiles> PreparedFiles { get; } = [];
         public CodexMultiplexerRegistration[] Registrations { get; }
         public CancellationToken Token => _stop.Token;
+        public string Project => _directory.Path;
         public CodexAppServerMultiplexer Router { get; }
         private Task? _front;
 
-        public Fixture(int extraProfiles = 0, bool allEnabled = true)
+        public Fixture(int extraProfiles = 0, bool allEnabled = true, bool withDefaults = false, bool officialProfiles = false,
+            bool apiUsage = false)
         {
+            var profileRoot = Path.Combine(_directory.Path, "profiles");
+            var catalogRoot = Path.Combine(_directory.Path, "catalogs");
             var store = new CodexProfileRevisionStore(Path.Combine(_directory.Path, "revisions"),
-                Path.Combine(_directory.Path, "catalogs"), new TestConfigFileSystem());
+                catalogRoot, new TestConfigFileSystem());
+            var handshakeProfile = apiUsage ? Guid.NewGuid() : A;
+            bool IsFixtureApi(Guid id) => apiUsage && (id == A || id == B);
+            CodexProfileFiles Files(Guid id) => new(profileRoot, id, IsFixtureApi(id));
             CodexMultiplexerProfile Profile(Guid id)
             {
                 Prepared.AddOrUpdate(id, 1, (_, count) => count + 1);
-                var files = new CodexProfileFiles(Path.Combine(_directory.Path, "profiles"), id, false);
+                var files = Files(id);
                 files.EnsureConfiguration();
+                if (IsFixtureApi(id))
+                {
+                    PreparedFiles[id] = files;
+                    var folder = Directory.CreateDirectory(Path.Combine(catalogRoot, id.ToString("D"), "fixture"));
+                    var catalog = Path.Combine(folder.FullName, "models.json");
+                    var format = CodexModelCatalogFormat.OpenReasoningModelInfo;
+                    var model = new CodexCatalogModel("api-fixture", "Fixture", ["medium"], "medium");
+                    var catalogText = CodexModelCatalog.Serialize([CodexModelCatalog.BuildEntry(model, format)], format);
+                    File.WriteAllText(files.CatalogPath!, catalogText);
+                    File.WriteAllText(catalog, catalogText);
+                    var route = new CodexIsolatedProviderRoute("fixture", "Fixture", "http://127.0.0.1:1234/v1", "responses", string.Empty)
+                    {
+                        CredentialCommand = new(Path.Combine(_directory.Path, "broker"), ["--fixture"]),
+                    };
+                    CodexProfileRevision ReadApi() => store.Prepare(files, new(model.Slug, route, CatalogPath: catalog), id,
+                        CodexProfileRevisionStore.Hash("credential"u8), CodexProfileRevisionStore.Hash("route"u8),
+                        CodexProfileRevisionStore.Hash("runtime"u8));
+                    return new(ReadApi(), ReadApi) { Files = files };
+                }
+                if (withDefaults)
+                {
+                    File.WriteAllText(files.ConfigurationPath, "model = \"default-fixture\"\nmodel_reasoning_effort = \"medium\"\n");
+                    PreparedFiles[id] = files;
+                    CodexProfileRevision ReadSource() => store.Prepare(files, new("default-fixture"), id,
+                        CodexProfileRevisionStore.Hash("credential"u8), CodexProfileRevisionStore.Hash("route"u8),
+                        CodexProfileRevisionStore.Hash("runtime"u8));
+                    return new(ReadSource(), ReadSource) { Files = files };
+                }
                 var initial = store.Prepare(files, new(null), id, CodexProfileRevisionStore.Hash("credential"u8),
                     CodexProfileRevisionStore.Hash("route"u8), CodexProfileRevisionStore.Hash("runtime"u8));
-                return new(initial, () => initial);
+                return new(initial, () => initial)
+                {
+                    BindAuthorizationAsync = (officialProfiles && (id == A || id == B)) || (apiUsage && id == handshakeProfile)
+                        ? (_, _, _) => Task.CompletedTask : null,
+                };
             }
             CodexMultiplexerRegistration Register(Guid id, bool enabled) =>
-                new(id, enabled, _ => Task.FromResult(Profile(id)));
-            Registrations = [Register(A, true), Register(B, true), .. Enumerable.Range(0, extraProfiles)
-                .Select(index => Register(Guid.NewGuid(), allEnabled || index % 2 == 0))];
+                new(id, enabled, _ => Task.FromResult(Profile(id))) { Files = IsFixtureApi(id) ? Files(id) : null };
+            var others = Enumerable.Range(0, extraProfiles).Select(index => Register(Guid.NewGuid(), allEnabled || index % 2 == 0));
+            if (apiUsage) others = others.Append(Register(handshakeProfile, true));
+            Registrations = [Register(A, true), Register(B, true), .. others];
             Router = new(new CodexManagedWorkspace(Path.Combine(_directory.Path, "native")), store,
-                Registrations, A, _directory.Path, Path.Combine(_directory.Path, "private"),
-                (profile, _, _, _) => Task.FromResult<ICodexMultiplexerProcess>(Processes.GetOrAdd(profile.ProfileId,
-                    id => new NativeFixture(id, Threads))), workerCapacity: 2);
+                Registrations, handshakeProfile, _directory.Path, Path.Combine(_directory.Path, "private"),
+                (profile, _, _, _) => Task.FromResult<ICodexMultiplexerProcess>(Processes.AddOrUpdate(profile.ProfileId,
+                    id => new NativeFixture(id, Threads, withDefaults), (id, current) =>
+                        current.HasExited ? new(id, Threads, withDefaults) : current)), workerCapacity: 2);
         }
 
-        public async Task<DesktopFixture> OpenDesktopAsync()
+        public async Task<DesktopFixture> OpenDesktopAsync(SendBarrier? barrier = null)
         {
             var pair = await SocketPairAsync(Token);
-            _front = Router.RunDesktopAsync(pair.Server, Token);
+            _front = Router.RunDesktopAsync(barrier is null ? pair.Server : new PausedSendSocket(pair.Server, barrier), Token);
             var desktop = new DesktopFixture(pair.Client, Token);
             await desktop.CallAsync("initialize", new { clientInfo = new { name = "fixture", version = "1" } });
             await desktop.SendAsync(new { method = "initialized" });
             return desktop;
         }
+
+        public Task WaitForDesktopDisconnectAsync() => (_front ?? throw new InvalidOperationException()).WaitAsync(Token);
 
         public async ValueTask DisposeAsync()
         {
@@ -283,39 +976,48 @@ public sealed class CodexAppServerMultiplexerTests
         }
     }
 
-    private sealed class NativeFixture(Guid profile, ConcurrentDictionary<Guid, Guid> threads) : ICodexMultiplexerProcess
+    private sealed class NativeFixture(Guid profile, ConcurrentDictionary<Guid, Guid> threads, bool withDefaults) : ICodexMultiplexerProcess
     {
         private readonly CancellationTokenSource _stop = new();
         private readonly SemaphoreSlim _send = new(1, 1);
         private WebSocket? _server;
-        private Task? _run;
+        private readonly ConcurrentDictionary<WebSocket, Task> _servers = [];
+        private int _disposed;
         public int ProcessId { get; } = Random.Shared.Next(1, int.MaxValue);
         public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
-        public bool HasExited => false;
+        public string ExecutablePath { get; } = Environment.ProcessPath!;
+        public bool HasExited => Volatile.Read(ref _disposed) != 0;
         public bool GatewayRequired { get; set; }
         public ConcurrentQueue<string> Methods { get; } = new();
+        public ConcurrentQueue<JsonElement> ThreadStarts { get; } = new();
+        public ConcurrentQueue<JsonElement> TurnStarts { get; } = new();
         public Channel<JsonElement> ApprovalReplies { get; } = Channel.CreateUnbounded<JsonElement>();
         public TaskCompletionSource StartReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource? BlockStart { get; set; }
+        public TaskCompletionSource CatalogReceived { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource? BlockCatalog { get; set; }
+        public ConcurrentQueue<JsonElement> AuthParameters { get; } = new();
+        public TaskCompletionSource RateReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource? BlockRate { get; set; }
 
         public async Task<WebSocket> ConnectAsync(CancellationToken cancellationToken)
         {
             var pair = await SocketPairAsync(cancellationToken);
-            _server = pair.Server;
-            _run = RunAsync(pair.Server);
+            Interlocked.CompareExchange(ref _server, pair.Server, null);
+            _servers.TryAdd(pair.Server, RunAsync(pair.Server));
             return pair.Client;
         }
 
         public void Disconnect() => _server?.Abort();
 
-        public Task ApprovalAsync(Guid threadId, string turnId) => SendAsync(new
+        public Task ApprovalAsync(Guid threadId, string turnId) => SendAsync(_server!, new
         {
             id = 0,
             method = "item/commandExecution/requestApproval",
             @params = new { threadId, turnId, itemId = "same-native-item-id" },
         });
 
-        public Task EmitAsync(string method, object parameters) => SendAsync(new { method, @params = parameters });
+        public Task EmitAsync(string method, object parameters) => SendAsync(_server!, new { method, @params = parameters });
 
         private async Task RunAsync(WebSocket socket)
         {
@@ -336,11 +1038,24 @@ public sealed class CodexAppServerMultiplexerTests
                     var thread = ReadThreadId(parameters) ?? Guid.Empty;
                     if (method == "thread/start")
                     {
+                        ThreadStarts.Enqueue(parameters.Clone());
                         StartReceived.TrySetResult();
                         if (BlockStart is { } block) await block.Task.WaitAsync(_stop.Token);
                         thread = Guid.NewGuid();
                         threads[thread] = profile;
                     }
+                    else if (method == "turn/start") TurnStarts.Enqueue(parameters.Clone());
+                    else if (method == "model/list")
+                    {
+                        CatalogReceived.TrySetResult();
+                        if (BlockCatalog is { } block) await block.Task.WaitAsync(_stop.Token);
+                    }
+                    else if (method == "account/rateLimits/read")
+                    {
+                        RateReceived.TrySetResult();
+                        if (BlockRate is { } block) await block.Task.WaitAsync(_stop.Token);
+                    }
+                    else if (method == "getAuthStatus") AuthParameters.Enqueue(parameters.Clone());
                     object result = method switch
                     {
                         "initialize" => new { userAgent = "fixture/" + NativeVersion },
@@ -352,8 +1067,17 @@ public sealed class CodexAppServerMultiplexerTests
                                 .Where(key => string.CompareOrdinal(key, ReadString(parameters, "cursor")) > 0).ToArray(),
                             nextCursor = (string?)null,
                         },
+                        "model/list" when withDefaults => new
+                        {
+                            data = new[] { new { id = "default-fixture", model = "default-fixture", isDefault = true,
+                                supportedReasoningEfforts = new[] { new { reasoningEffort = "medium" }, new { reasoningEffort = "max" } } } },
+                            nextCursor = (string?)null,
+                        },
                         "model/list" => new { data = Array.Empty<object>(), nextCursor = "native-cursor" },
                         "account/gatewayOAuth/read" => new { providerId = "openai", providerName = profile.ToString("D"), required = GatewayRequired },
+                        "account/read" => new { account = new { type = "chatgpt", email = profile.ToString("D"), planType = "plus" }, requiresOpenaiAuth = true },
+                        "account/rateLimits/read" => new { rateLimits = new { primary = new { usedPercent = 17 } } },
+                        "getAuthStatus" => new { authMethod = "chatgptAuthTokens", authToken = "do-not-return-fixture", requiresOpenaiAuth = true },
                         "config/read" => new
                         {
                             config = new
@@ -367,7 +1091,7 @@ public sealed class CodexAppServerMultiplexerTests
                         "turn/start" => new { turn = new { id = "same-native-turn-id", status = "inProgress" } },
                         _ => new { },
                     };
-                    await SendAsync(new { id, result });
+                    await SendAsync(socket, new { id, result });
                     if (method == "turn/interrupt")
                         await EmitAsync("turn/completed", new { threadId = thread, turn = new { id = "same-native-turn-id", status = "interrupted" } });
                 }
@@ -375,18 +1099,19 @@ public sealed class CodexAppServerMultiplexerTests
             catch (Exception error) when (error is IOException or OperationCanceledException or WebSocketException) { }
         }
 
-        private async Task SendAsync(object frame)
+        private async Task SendAsync(WebSocket socket, object frame)
         {
             await _send.WaitAsync(_stop.Token);
-            try { await SendFrameAsync(_server!, frame, _stop.Token); }
+            try { await SendFrameAsync(socket, frame, _stop.Token); }
             finally { _send.Release(); }
         }
 
         public async ValueTask DisposeAsync()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             await _stop.CancelAsync();
-            if (_run is not null) await _run;
-            _server?.Dispose();
+            await Task.WhenAll(_servers.Values);
+            foreach (var socket in _servers.Keys) socket.Dispose();
             _send.Dispose();
             _stop.Dispose();
         }
@@ -396,6 +1121,7 @@ public sealed class CodexAppServerMultiplexerTests
     {
         private int _next;
         private readonly List<JsonElement> _events = [];
+        public IReadOnlyList<JsonElement> Buffered => _events;
         public Task SendAsync(object frame) => SendFrameAsync(socket, frame, token);
 
         public async Task<JsonElement> ReadAsync(Func<JsonElement, bool> predicate)
@@ -426,14 +1152,50 @@ public sealed class CodexAppServerMultiplexerTests
         public async Task<JsonElement> CallAsync(string method, object parameters) =>
             await TryCallAsync(method, parameters) ?? throw new InvalidOperationException($"Fixture RPC failed: {method}");
 
-        public async Task<Guid> StartThreadAsync() =>
-            ReadThreadId(await CallAsync("thread/start", new { })) ?? throw new InvalidDataException();
+        public async Task<Guid> StartThreadAsync(object? parameters = null) =>
+            ReadThreadId(await CallAsync("thread/start", parameters ?? new { })) ?? throw new InvalidDataException();
 
         public ValueTask DisposeAsync()
         {
             socket.Abort();
             socket.Dispose();
             return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class SendBarrier
+    {
+        private int _armed;
+        public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Arm() => Interlocked.Exchange(ref _armed, 1);
+
+        public Task WaitAsync(CancellationToken token)
+        {
+            if (Interlocked.Exchange(ref _armed, 0) == 0) return Task.CompletedTask;
+            Reached.TrySetResult();
+            return Release.Task.WaitAsync(token);
+        }
+    }
+
+    private sealed class PausedSendSocket(WebSocket socket, SendBarrier barrier) : WebSocket
+    {
+        public override WebSocketCloseStatus? CloseStatus => socket.CloseStatus;
+        public override string? CloseStatusDescription => socket.CloseStatusDescription;
+        public override WebSocketState State => socket.State;
+        public override string? SubProtocol => socket.SubProtocol;
+        public override void Abort() => socket.Abort();
+        public override void Dispose() => socket.Dispose();
+        public override Task CloseAsync(WebSocketCloseStatus status, string? description, CancellationToken token) =>
+            socket.CloseAsync(status, description, token);
+        public override Task CloseOutputAsync(WebSocketCloseStatus status, string? description, CancellationToken token) =>
+            socket.CloseOutputAsync(status, description, token);
+        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken token) =>
+            socket.ReceiveAsync(buffer, token);
+        public override async Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken token)
+        {
+            await barrier.WaitAsync(token);
+            await socket.SendAsync(buffer, type, end, token);
         }
     }
 

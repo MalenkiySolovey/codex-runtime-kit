@@ -6,6 +6,7 @@ namespace Codex.RuntimeKit.Lifecycle;
 
 public sealed record CodexThreadBinding(Guid ThreadId, Guid ProfileId, int Generation, Guid? ParentThreadId)
 {
+    public Guid? LogicalThreadId { get; init; }
     public Guid? CredentialReference { get; init; }
     public string? CredentialRevision { get; init; }
     public string? RouteRevision { get; init; }
@@ -38,6 +39,8 @@ public sealed class CodexManagedWorkspace
     public string PluginsDirectory => Path.Combine(RootDirectory, "plugins");
     internal string BindingsDirectory => Path.Combine(RootDirectory, "managed-thread-bindings");
     internal string ManagedWriterLocksDirectory => Path.Combine(BindingsDirectory, "writers");
+    internal string ReplacementIntentsDirectory => Path.Combine(BindingsDirectory, "replacements");
+    internal string LogicalReplacementsDirectory => Path.Combine(ReplacementIntentsDirectory, "logical");
 
     /// <summary>Resolves a native live or archived rollout path within the canonical workspace.</summary>
     public string ResolveRolloutPath(string nativePath, bool archived = false)
@@ -147,7 +150,7 @@ public sealed class CodexManagedWorkspace
 }
 
 /// <summary>Persists thread ownership beside native state. Only native Codex writes conversation data.</summary>
-public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
+public sealed partial class CodexThreadBindings(CodexManagedWorkspace workspace)
 {
     private readonly CodexManagedWorkspace _workspace = workspace ?? throw new ArgumentNullException(nameof(workspace));
     internal CodexManagedWorkspace Workspace => _workspace;
@@ -169,15 +172,7 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
         return RecordBinding(threadId, revision.ProfileId, parentThreadId, revision);
     }
 
-    internal CodexThreadBinding BindNativeMigration(Guid threadId, CodexProfileRevision target, Guid parentThreadId,
-        CodexProfileRevision source)
-    {
-        Resolve(parentThreadId, source);
-        return RecordBinding(threadId, target.ProfileId, parentThreadId, target, source);
-    }
-
-    private CodexThreadBinding RecordBinding(Guid threadId, Guid profileId, Guid? parentThreadId, CodexProfileRevision? revision,
-        CodexProfileRevision? parentRevision = null)
+    private CodexThreadBinding RecordBinding(Guid threadId, Guid profileId, Guid? parentThreadId, CodexProfileRevision? revision)
     {
         if (threadId == Guid.Empty || profileId == Guid.Empty || parentThreadId == threadId)
         {
@@ -187,7 +182,7 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
         if (parentThreadId is { } parent)
         {
             if (revision is null) Resolve(parent, profileId);
-            else Resolve(parent, parentRevision ?? revision);
+            else Resolve(parent, revision);
         }
         var path = BindingPath(threadId);
         Directory.CreateDirectory(_workspace.BindingsDirectory);
@@ -246,7 +241,7 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
     private CodexThreadBinding ReadBinding(Guid threadId)
     {
         var path = BindingPath(threadId);
-        using var stream = File.OpenRead(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         var binding = JsonSerializer.Deserialize<CodexThreadBinding>(stream);
         if (binding is null || binding.ThreadId != threadId || binding.Generation <= 0 || binding.ProfileId == Guid.Empty)
         {
@@ -283,28 +278,54 @@ public sealed class CodexThreadBindings(CodexManagedWorkspace workspace)
             throw new UnauthorizedAccessException("The applied configuration belongs to another connection.");
         }
 
-        var thread = Resolve(threadId, appliedRevision);
         if (eligibleRevisionId != appliedRevision.RevisionId || workerId == Guid.Empty || executionId == Guid.Empty)
         {
             throw new InvalidOperationException("The worker is not on an eligible revision for this execution.");
         }
 
-        return new CodexTurnLease(new(thread, appliedRevision, workerId, executionId) { WorkerGeneration = workerGeneration },
-            AcquireWriter(threadId));
+        var writer = AcquireWriter(threadId);
+        try
+        {
+            RequireNoPendingReplacement(threadId);
+            var thread = Resolve(threadId, appliedRevision);
+            return new CodexTurnLease(new(thread, appliedRevision, workerId, executionId) { WorkerGeneration = workerGeneration }, writer);
+        }
+        catch
+        {
+            writer.Dispose();
+            throw;
+        }
     }
 
     public IDisposable AcquireThreadWriter(Guid threadId, Guid authorizedProfileId)
     {
-        Resolve(threadId, authorizedProfileId);
-        return AcquireWriter(threadId);
+        var writer = AcquireWriter(threadId);
+        try
+        {
+            RequireNoPendingReplacement(threadId);
+            Resolve(threadId, authorizedProfileId);
+            return writer;
+        }
+        catch
+        {
+            writer.Dispose();
+            throw;
+        }
     }
 
     private FileStream AcquireWriter(Guid threadId)
     {
-        var path = Path.Combine(_workspace.ManagedWriterLocksDirectory, $"{threadId:D}.lock");
-        CodexProfileFiles.ValidateLocalPath(path);
+        var path = WriterPath(LogicalIdOf(threadId));
         Directory.CreateDirectory(_workspace.ManagedWriterLocksDirectory);
         return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    private string WriterPath(Guid threadId)
+    {
+        if (threadId == Guid.Empty) throw new ArgumentException("A native thread ID is required.", nameof(threadId));
+        var path = Path.Combine(_workspace.ManagedWriterLocksDirectory, $"{threadId:D}.lock");
+        CodexProfileFiles.ValidateLocalPath(path);
+        return path;
     }
 
     private string BindingPath(Guid threadId)

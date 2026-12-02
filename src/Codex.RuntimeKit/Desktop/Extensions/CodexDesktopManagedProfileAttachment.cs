@@ -17,8 +17,9 @@ public sealed class CodexDesktopManagedProfileAttachment
 {
     private const string ExtensionId = "ccc.managed-profiles";
     private const string ArchiveHash = "C524092E7DF40F372081771FE2AFE1B2FDF4920C6DF014C5432B4517A5330BA0";
-    private const string ScriptHash = "91B12096FA64820E674491F2453108DEA62C9A4EF85C58D7CE041562270DD02D";
-    private const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopManagedProfiles.js";
+    internal const string ScriptHash = "FDF665AAE2A4BAC63D09E5F7B4693985FD11FC4ABF33070F338C1B6CFFC8986F";
+    internal const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopManagedProfiles.js";
+    private const string ActionUnavailable = "The selected profile action is unavailable.";
     private const int PageSize = 32;
     private static readonly Version VerifiedVersion = new(26, 1120, 6357, 0);
     private const string ReadInteraction = """
@@ -43,12 +44,14 @@ public sealed class CodexDesktopManagedProfileAttachment
             return new(CodexDesktopExtensionResultState.Failed, "desktop.managed-profiles.resource-missing");
         using var reader = new StreamReader(resource);
         var source = (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).ReplaceLineEndings("\n");
-        var package = new CodexDesktopExtensionPackage(ExtensionId, new(1, 0), VerifiedVersion, VerifiedVersion, ScriptHash, source)
+        var package = new CodexDesktopExtensionPackage(ExtensionId, new(1, 1), VerifiedVersion, VerifiedVersion, ScriptHash, source)
         {
             RestorePayloadOnReload = false,
             RequiresProfileFolderToolbar = true,
             ProvidesInteraction = true,
         };
+        // A cold Work launch can spend the entire renderer discovery window before the native frontend is usable.
+        await multiplexer.WaitForDesktopAsync(cancellationToken).ConfigureAwait(false);
         var transport = new CodexDesktopDebugTransport();
         var owner = new WindowsCodexDesktopListenerOwnerResolver();
         var deadline = Stopwatch.StartNew();
@@ -92,6 +95,7 @@ public sealed class CodexDesktopManagedProfileAttachment
         if (!result.Succeeded) return result;
 
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(275));
+        using var replacementLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var nonce = Guid.NewGuid().ToString("N");
         var page = 0;
         var message = string.Empty;
@@ -100,7 +104,10 @@ public sealed class CodexDesktopManagedProfileAttachment
         View? view = null;
         Guid? draftProfile = null;
         var drafts = new Dictionary<string, Guid>(StringComparer.Ordinal);
-        DefaultsDialog? defaults = null;
+        DefaultsReply? defaults = null;
+        DefaultsLoad? defaultsLoad = null;
+        Task<ReplacementReply>? replacementTask = null;
+        ReplacementReply? replacement = null;
         Dictionary<Guid, CodexManagedConnectionLabel> labels = [];
         var refreshed = DateTimeOffset.MinValue;
         var published = DateTimeOffset.MinValue;
@@ -118,7 +125,8 @@ public sealed class CodexDesktopManagedProfileAttachment
                     view = null;
                     draftProfile = null;
                     drafts.Clear();
-                    defaults = null;
+                    ClearDefaults();
+                    replacement = null;
                     tickPayload = null;
                     message = string.Empty;
                 }
@@ -130,14 +138,40 @@ public sealed class CodexDesktopManagedProfileAttachment
                 {
                     view = requestedView;
                     draftProfile = view is { ThreadId: null } && drafts.TryGetValue(view.Key, out var pinned) ? pinned : null;
-                    defaults = null;
+                    replacement = null;
                     message = string.Empty;
-                    try { ApplyView(mux, connection.Value, admission, view, draftProfile); }
+                    try { ApplyView(mux, connection.Value, admission, view, draftProfile, restoreDraftPin: true); }
                     catch (CodexMultiplexerException)
                     {
                         view = null;
                         continue;
                     }
+                }
+
+                if (defaultsLoad is { } load)
+                {
+                    var current = IsCurrentDefaultsRequest(load.Request, currentConnection, admission.Revision, view);
+                    if (!current && !load.Cancellation.IsCancellationRequested)
+                        await load.Cancellation.CancelAsync().ConfigureAwait(false);
+                    if (load.Completion.IsCompleted)
+                    {
+                        var reply = await load.Completion.ConfigureAwait(false);
+                        if (current && !load.Cancellation.IsCancellationRequested)
+                        {
+                            ClearDefaults();
+                            defaults = reply;
+                        }
+                        else if (reply.Ticket is { } discarded) mux.DiscardDesktopDefaultsTicket(load.Request.ConnectionId, discarded);
+                        load.Cancellation.Dispose();
+                        defaultsLoad = null;
+                    }
+                }
+
+                if (replacementTask is { IsCompleted: true } complete)
+                {
+                    var reply = await complete.ConfigureAwait(false);
+                    replacementTask = null;
+                    if (reply.ConnectionId == currentConnection && reply.View == view) replacement = reply;
                 }
 
                 if (DateTimeOffset.UtcNow - refreshed >= TimeSpan.FromSeconds(2) || labels.Count == 0)
@@ -147,8 +181,12 @@ public sealed class CodexDesktopManagedProfileAttachment
                     refreshed = DateTimeOffset.UtcNow;
                 }
                 var request = Property(input, "request");
+                var selectionHandled = false;
                 if (request.ValueKind == JsonValueKind.Object)
                 {
+                    var kind = ReadString(request, "kind");
+                    selectionHandled = kind is "default" or "draft";
+                    var requestId = kind is "replace" or "defaults" or "close-defaults" ? ReadGuid(request, "requestId") : null;
                     try
                     {
                         if (ReadString(request, "nonce") != nonce || !Property(request, "revision").TryGetInt64(out var expected) ||
@@ -157,7 +195,7 @@ public sealed class CodexDesktopManagedProfileAttachment
                         var profile = ReadGuid(request, "profile");
                         if (profile is null && Property(request, "profile").ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
                             throw new CodexMultiplexerException("The selected connection is invalid.");
-                        switch (ReadString(request, "kind"))
+                        switch (kind)
                         {
                             case "page":
                                 var requested = Property(request, "page");
@@ -168,71 +206,105 @@ public sealed class CodexDesktopManagedProfileAttachment
                                 break;
                             case "draft":
                                 var draft = RequireView(request, view);
-                                if (draft.ThreadId is not null)
-                                    throw new CodexMultiplexerException("This composer already owns a native chat.");
-                                draftProfile = profile is null ? null : RequireChoice(profile, admission, labels);
-                                ApplyView(mux, connection.Value, admission, view, draftProfile);
+                                if (draft.DraftId is null)
+                                    throw new CodexMultiplexerException("This composer has no verified native draft.");
+                                Guid? selectedDraftProfile = profile is null ? null : RequireChoice(profile, admission, labels);
+                                ApplyView(mux, connection.Value, admission, view, selectedDraftProfile);
+                                draftProfile = selectedDraftProfile;
                                 if (draftProfile is { } pin)
                                 {
-                                    if (drafts.Count >= 16) drafts.Remove(drafts.Keys.First());
+                                    if (drafts.Count >= 16 && !drafts.ContainsKey(draft.Key)) drafts.Remove(drafts.Keys.First());
                                     drafts[draft.Key] = pin;
                                 }
                                 else drafts.Remove(draft.Key);
                                 break;
                             case "defaults":
-                                var composed = ReadString(request, "scope") == "chat";
-                                var defaultsView = composed ? RequireView(request, view) : null;
-                                var defaultsOwner = defaultsView is null ? admission.DefaultProfileId :
-                                    ResolveOwner(mux, defaultsView, draftProfile, admission.DefaultProfileId);
-                                if (defaultsOwner is not { } settingsProfile)
-                                    throw new CodexMultiplexerException("The selected view has no connection defaults.");
-                                var editable = await mux.ReadManagedDefaultsAsync(settingsProfile, defaultsView?.ThreadId,
-                                    admission.Revision, composed, cancellationToken).ConfigureAwait(false);
-                                defaults = new(mux.IssueDefaultsTicket(connection.Value, editable, composed), editable);
+                                if (requestId is not { } defaultsId || defaultsId == Guid.Empty)
+                                    throw new CodexMultiplexerException("The defaults request is invalid.");
+                                var defaultsScope = ReadProfileAction(request, view);
+                                if (defaultsLoad is not null)
+                                    throw new CodexMultiplexerException("Another defaults request is still finishing. Try again.");
+                                ClearDefaults();
+                                var loadRequest = new DefaultsRequest(currentConnection, admission.Revision, defaultsId,
+                                    defaultsScope.Profile, defaultsScope.View);
+                                var loadLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                                defaultsLoad = new(loadRequest, loadLifetime, ReadDefaultsAsync(mux, loadRequest, loadLifetime.Token));
                                 break;
                             case "close-defaults":
-                                defaults = null;
+                                if (defaultsLoad is { } pending && pending.Request.RequestId == requestId)
+                                    await pending.Cancellation.CancelAsync().ConfigureAwait(false);
+                                if (defaults?.Request.RequestId == requestId) ClearDefaults();
                                 break;
                             case "files":
-                                var scoped = ReadString(request, "scope") switch
-                                {
-                                    "global" => admission.DefaultProfileId,
-                                    "chat" => ResolveOwner(mux, RequireView(request, view), draftProfile, admission.DefaultProfileId),
-                                    _ => null,
-                                };
-                                OpenProfileFolder(mux, scoped, openFolder);
+                                var folderScope = ReadProfileAction(request, view);
+                                var files = mux.GetDesktopProfileFiles(connection.Value, admission.Revision, folderScope.Profile,
+                                    folderScope.View?.ThreadId, folderScope.View?.DraftId, folderScope.View is not null);
+                                files.EnsureConfiguration();
+                                CodexProfileFiles.ValidateLocalPath(files.DirectoryPath);
+                                openFolder(files.DirectoryPath);
                                 break;
                             case "replace":
-                                var existing = RequireView(request, view).ThreadId ??
+                                if (requestId is not { } id || id == Guid.Empty)
+                                    throw new CodexMultiplexerException("The replacement confirmation is invalid.");
+                                var confirmedView = RequireView(request, view);
+                                var existing = confirmedView.ThreadId ??
                                     throw new CodexMultiplexerException("The active composer has no chat to move.");
                                 var target = RequireChoice(profile, admission, labels);
-                                await mux.ReplaceIdleThreadConnectionAsync(existing, target, expected, cancellationToken).ConfigureAwait(false);
+                                if (replacementTask is not null)
+                                    throw new CodexMultiplexerException("A confirmed chat replacement is already in progress.");
+                                replacement = null;
+                                replacementTask = CompleteReplacementAsync(mux, currentConnection, confirmedView, id,
+                                    existing, target, expected, replacementLifetime.Token);
                                 break;
                             default:
                                 throw new CodexMultiplexerException("The requested profile action is unsupported.");
                         }
                         message = string.Empty;
                     }
-                    catch (CodexMultiplexerException exception) { message = exception.Message; }
+                    catch (CodexMultiplexerException exception) { ReportFailure(exception.Message); }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
                     {
-                        message = "The selected profile action is unavailable.";
+                        ReportFailure(ActionUnavailable);
                     }
                     admission = mux.ReadAdmission();
+
+                    void ReportFailure(string reason)
+                    {
+                        if (kind == "replace" && requestId is { } id && view is { } current)
+                            replacement = new(currentConnection, current, id, Succeeded: false, reason);
+                        else if (kind == "defaults" && requestId is { } failed)
+                        {
+                            ClearDefaults();
+                            defaults = new(new(currentConnection, admission.Revision, failed, Guid.Empty, null), Error: reason);
+                        }
+                        else
+                            message = reason;
+                    }
                 }
-                if (defaults is not null && defaults.View.AdmissionRevision != admission.Revision) defaults = null;
+                if (defaults is not null && !IsCurrentDefaultsRequest(defaults.Request, currentConnection, admission.Revision, view))
+                    ClearDefaults();
                 var selectable = labels.Values.Where(label =>
                         admission.Profiles.GetValueOrDefault(label.ProfileId, CodexMultiplexerAvailability.Disabled) ==
                         CodexMultiplexerAvailability.Enabled)
                     .OrderBy(label => label.Label, StringComparer.CurrentCultureIgnoreCase).ThenBy(label => label.ProfileId).ToArray();
                 page = Math.Min(page, Math.Max(0, (selectable.Length - 1) / PageSize));
                 var chat = view is null ? null : ResolveOwner(mux, view, draftProfile, admission.DefaultProfileId);
+                var chatRevision = chat is { } chatProfile ? mux.ReadRevisionStatus(chatProfile) : null;
                 var chatLabel = Label(chat);
                 if (chat is { } selected && admission.Profiles.GetValueOrDefault(selected, CodexMultiplexerAvailability.Disabled) is { } availability)
                 {
                     if (availability == CodexMultiplexerAvailability.Draining) chatLabel = AppendState(chatLabel, "Draining", "Завершает работу");
                     if (availability == CodexMultiplexerAvailability.Disabled) chatLabel = AppendState(chatLabel, "Unavailable", "Недоступно");
                 }
+                var nativeDraft = view?.DraftId;
+                var startTicket = nativeDraft is null ? null :
+                    mux.IssueDesktopDraftStart(currentConnection, admission.Revision, nativeDraft, draftProfile);
+                var defaultRevision = admission.DefaultProfileId is { } defaultProfile ? mux.ReadRevisionStatus(defaultProfile) : null;
+                var usage = mux.ReadDefaultApiUsageBinding()?.Scope;
+                var usageScope = usage is not null && usage.ConnectionId == currentConnection &&
+                    usage.AdmissionRevision == admission.Revision && usage.ProfileId == admission.DefaultProfileId &&
+                    labels.GetValueOrDefault(usage.ProfileId) is { Api: true, Available: true } ? usage.Marker : null;
+                var defaultsModel = defaults?.View?.Settings.Model;
                 var payload = JsonSerializer.SerializeToElement(new
                 {
                     nonce,
@@ -244,21 +316,27 @@ public sealed class CodexDesktopManagedProfileAttachment
                         .Select(label => new { id = label.ProfileId, label = Sanitize(label.Label), label.Api, label.Available }),
                     defaultId = admission.DefaultProfileId,
                     defaultLabel = Label(admission.DefaultProfileId),
+                    usageScope,
                     chatId = chat,
                     chatLabel,
                     draftProfile,
+                    draftStart = startTicket is null ? null : new { draftId = nativeDraft, ticket = startTicket },
                     viewKey = view?.Key,
                     threadId = view?.ThreadId,
                     busy = view?.ThreadId is { } thread && mux.GetExecution(thread) is not null,
-                    chatConfiguration = chat is { } chatProfile ? mux.ReadRevisionStatus(chatProfile)?.State.ToString() : null,
-                    defaultConfiguration = admission.DefaultProfileId is { } defaultProfile ? mux.ReadRevisionStatus(defaultProfile)?.State.ToString() : null,
+                    chatConfiguration = chatRevision?.State.ToString(),
+                    chatSettingsRevision = chatRevision?.Applied.RevisionId,
+                    defaultConfiguration = defaultRevision?.State.ToString(),
+                    replacement = replacement is null ? null : new { replacement.RequestId, replacement.Succeeded, replacement.Message },
                     defaults = defaults is null ? null : new
                     {
+                        defaults.Request.RequestId,
                         defaults.Ticket,
-                        label = Label(defaults.View.ProfileId),
-                        model = defaults.View.Settings.Model,
-                        effort = defaults.View.Settings.ReasoningEffort,
-                        models = defaults.View.Models.Where(model => !model.Hidden).OrderByDescending(model => model.Model == defaults.View.Settings.Model)
+                        defaults.Error,
+                        label = Label(defaults.View?.ProfileId),
+                        model = defaultsModel,
+                        effort = defaults.View?.Settings.ReasoningEffort,
+                        models = defaults.View?.Models.Where(model => !model.Hidden).OrderByDescending(model => model.Model == defaultsModel)
                             .Take(30).Select(model => new
                             {
                                 model.Model,
@@ -270,7 +348,7 @@ public sealed class CodexDesktopManagedProfileAttachment
                     message,
                 }, JsonSerializerOptions.Web);
                 var serialized = payload.GetRawText();
-                if (serialized != tickPayload || DateTimeOffset.UtcNow - published > TimeSpan.FromSeconds(3))
+                if (selectionHandled || serialized != tickPayload || DateTimeOffset.UtcNow - published > TimeSpan.FromSeconds(3))
                 {
                     var update = await host.UpdatePayloadAsync(ExtensionId, payload, renderer, cancellationToken).ConfigureAwait(false);
                     if (update.Succeeded)
@@ -283,16 +361,75 @@ public sealed class CodexDesktopManagedProfileAttachment
         }
         finally
         {
-            mux.SetDesktopThread(null);
+            await replacementLifetime.CancelAsync().ConfigureAwait(false);
+            if (defaultsLoad is { } load)
+            {
+                using var pending = load.Cancellation;
+                await pending.CancelAsync().ConfigureAwait(false);
+                if ((await load.Completion.ConfigureAwait(false)).Ticket is { } discarded)
+                    mux.DiscardDesktopDefaultsTicket(load.Request.ConnectionId, discarded);
+            }
+            ClearDefaults();
+            if (connection is { } attached) mux.DetachDesktopComposer(attached);
             using var detach = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             try { await host.RemoveAsync(ExtensionId, renderer, detach.Token).ConfigureAwait(false); }
             catch (Exception exception) when (exception is IOException or InvalidOperationException or
                 System.Net.WebSockets.WebSocketException or OperationCanceledException)
             { }
+            if (replacementTask is not null)
+            {
+                try { await replacementTask.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (replacementLifetime.IsCancellationRequested) { }
+            }
         }
         return result;
 
+        void ClearDefaults()
+        {
+            if (defaults?.Ticket is { } ticket) mux.DiscardDesktopDefaultsTicket(defaults.Request.ConnectionId, ticket);
+            defaults = null;
+        }
+
         string? Label(Guid? id) => id is { } value && labels.TryGetValue(value, out var item) ? Sanitize(item.Label) : null;
+    }
+
+    private static bool IsCurrentDefaultsRequest(DefaultsRequest request, Guid connection, long revision, View? composer) =>
+        request.ConnectionId == connection && request.AdmissionRevision == revision && (request.Composer is null || request.Composer == composer);
+
+    private static async Task<DefaultsReply> ReadDefaultsAsync(CodexAppServerMultiplexer mux, DefaultsRequest request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var (ticket, view) = await mux.OpenDesktopDefaultsAsync(request.ConnectionId, request.AdmissionRevision,
+                request.ProfileId, request.Composer?.ThreadId, request.Composer?.DraftId, request.Composer is not null,
+                cancellationToken).ConfigureAwait(false);
+            return new(request, ticket, view);
+        }
+        catch (CodexMultiplexerException exception) { return new(request, Error: exception.Message); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or
+            OperationCanceledException or System.Net.WebSockets.WebSocketException)
+        {
+            return new(request, Error: ActionUnavailable);
+        }
+    }
+
+    private static async Task<ReplacementReply> CompleteReplacementAsync(CodexAppServerMultiplexer mux,
+        Guid connectionId, View view, Guid requestId, Guid threadId, Guid target, long revision, CancellationToken token)
+    {
+        try
+        {
+            await mux.ReplaceIdleThreadConnectionAsync(threadId, target, revision, token).ConfigureAwait(false);
+            return new(connectionId, view, requestId, Succeeded: true, string.Empty);
+        }
+        catch (CodexMultiplexerException exception)
+        {
+            return new(connectionId, view, requestId, Succeeded: false, exception.Message);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return new(connectionId, view, requestId, Succeeded: false, ActionUnavailable);
+        }
     }
 
     private static async Task<JsonElement> ReadInteractionAsync(CodexDesktopCdpSession renderer, CancellationToken token)
@@ -305,14 +442,14 @@ public sealed class CodexDesktopManagedProfileAttachment
     }
 
     private static void ApplyView(CodexAppServerMultiplexer mux, Guid connection, CodexMultiplexerAdmission admission,
-        View? view, Guid? draftProfile)
+        View? view, Guid? draftProfile, bool restoreDraftPin = false)
     {
         if (view?.ThreadId is { } id && mux.FindThreadOwner(id) is null)
         {
-            mux.SetDesktopThread(null);
+            mux.SetDesktopComposer(connection, admission.Revision, null, null);
             return;
         }
-        mux.SetDesktopComposer(connection, admission.Revision, view?.ThreadId, draftProfile);
+        mux.SetDesktopComposer(connection, admission.Revision, view?.ThreadId, draftProfile, view?.DraftId, restoreDraftPin);
     }
 
     private static View? ReadView(JsonElement value)
@@ -321,7 +458,11 @@ public sealed class CodexDesktopManagedProfileAttachment
             key.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not ('_' or '-')))
             return null;
         var id = ReadGuid(value, "threadId");
-        return Property(value, "threadId").ValueKind == JsonValueKind.Null || id is not null ? new(key, id) : null;
+        if (id is not null && Property(value, "draftId").ValueKind == JsonValueKind.Undefined)
+            return new(key, id, null);
+        var draft = ReadString(value, "draftId");
+        return Property(value, "threadId").ValueKind == JsonValueKind.Null &&
+            CodexAppServerMultiplexer.IsDesktopDraftId(draft) && key == "draft-" + draft ? new(key, null, draft) : null;
     }
 
     private static View RequireView(JsonElement request, View? current)
@@ -344,13 +485,13 @@ public sealed class CodexDesktopManagedProfileAttachment
         return id;
     }
 
-    private static void OpenProfileFolder(CodexAppServerMultiplexer mux, Guid? profileId, Action<string> openFolder)
-    {
-        if (profileId is not { } id || mux.GetProfileFiles(id) is not { } files)
-            throw new CodexMultiplexerException("The selected view has no connection folder.");
-        files.EnsureConfiguration();
-        openFolder(files.DirectoryPath);
-    }
+    private static (Guid Profile, View? View) ReadProfileAction(JsonElement request, View? current) =>
+        ReadGuid(request, "profile") is { } profile ? ReadString(request, "scope") switch
+        {
+            "global" => (profile, null),
+            "chat" => (profile, RequireView(request, current)),
+            _ => throw new CodexMultiplexerException("The profile action has no verified scope."),
+        } : throw new CodexMultiplexerException("The profile action has no selected connection.");
 
     private static void OpenInShell(string directory)
     {
@@ -371,6 +512,9 @@ public sealed class CodexDesktopManagedProfileAttachment
         return Convert.ToHexString(await SHA256.HashDataAsync(file, token).ConfigureAwait(false)) == ArchiveHash;
     }
 
-    private sealed record View(string Key, Guid? ThreadId);
-    private sealed record DefaultsDialog(string Ticket, CodexManagedDefaultsView View);
+    private sealed record View(string Key, Guid? ThreadId, string? DraftId);
+    private sealed record DefaultsRequest(Guid ConnectionId, long AdmissionRevision, Guid RequestId, Guid ProfileId, View? Composer);
+    private sealed record DefaultsReply(DefaultsRequest Request, string? Ticket = null, CodexManagedDefaultsView? View = null, string? Error = null);
+    private sealed record DefaultsLoad(DefaultsRequest Request, CancellationTokenSource Cancellation, Task<DefaultsReply> Completion);
+    private sealed record ReplacementReply(Guid ConnectionId, View View, Guid RequestId, bool Succeeded, string Message);
 }

@@ -4,8 +4,10 @@
   const railSelector = "[data-app-navigation-rail]";
   const sidebarSelector = "[data-slate-sidebar-content]";
   const rootAttribute = "data-codex-control-center-api-balance-native";
+  const scopeAttribute = "data-ccc-managed-api-usage-scope";
+  const scopeChanged = "ccc-managed-api-usage-scope";
   const leaseMilliseconds = 12000;
-  let components, initialization, current, surface, lease;
+  let components, initialization, current, surface, lease, managedScope;
   let disposed = false;
 
   const displayText = (value, maximum) => typeof value === "string" && value.trim().length > 0 &&
@@ -29,9 +31,16 @@
 
   const clear = () => {
     clearTimeout(lease);
-    current = undefined;
+    current = managedScope = undefined;
     removeSurface();
   };
+
+  const ownsScope = (scope) => typeof scope === "string" && /^[0-9a-f]{64}$/.test(scope) &&
+    document.documentElement.getAttribute(scopeAttribute) === scope;
+  const clearChangedScope = () => {
+    if (managedScope !== undefined && !ownsScope(managedScope)) clear();
+  };
+  window.addEventListener(scopeChanged, clearChangedScope);
 
   const isVisible = (element) => {
     const rect = element.getBoundingClientRect();
@@ -155,6 +164,7 @@
   };
 
   const render = () => {
+    clearChangedScope();
     if (disposed || !components || !current || location.href !== "app://-/index.html") return;
     const profile = findProfileAnchor();
     if (!profile || document.querySelector("[data-ambient-usage-label]")) {
@@ -219,12 +229,16 @@
   };
 
   return {
-    update(payload) {
+    update(input) {
+      const scope = input?.managedScope;
+      if (scope !== undefined && !ownsScope(scope)) return;
+      const payload = scope === undefined ? input : input.presentation;
       if (disposed || !safePayload(payload)) {
         clear();
         return;
       }
 
+      managedScope = scope;
       current = payload;
       clearTimeout(lease);
       lease = setTimeout(clear, leaseMilliseconds);
@@ -233,6 +247,7 @@
     },
     cleanup() {
       disposed = true;
+      window.removeEventListener(scopeChanged, clearChangedScope);
       clear();
     },
   };

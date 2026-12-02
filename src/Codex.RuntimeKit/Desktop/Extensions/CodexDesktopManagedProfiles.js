@@ -1,7 +1,13 @@
 (() => {
   const marker = 'data-ccc-managed-profiles';
   const dialogMarker = 'data-ccc-managed-profile-dialog';
+  const usageScopeAttribute = 'data-ccc-managed-api-usage-scope';
+  const usageScopeChanged = 'ccc-managed-api-usage-scope';
   const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const draftStartField = 'codex_runtime_kit.draft_start';
+  const draftPrefix = 'client-new-thread:';
+  const nativeDraftId = value => typeof value === 'string' && value.startsWith(draftPrefix) &&
+    guid.test(value.slice(draftPrefix.length)) ? value.slice(draftPrefix.length).toLowerCase() : null;
   const visible = node => {
     const box = node.getBoundingClientRect();
     return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility === 'visible';
@@ -19,30 +25,94 @@
     return null;
   };
 
-  let state, action, dialog, footer, composer, menuRow, disconnectTimer;
+  let state, action, dialog, footer, composer, menuRow, footerLayout, disconnectTimer;
   let schedule = 0;
   let disposed = false;
+  let awaitingDefault = false;
   let draftPin = null;
   let currentView;
-  let shownDefaults;
-  const editorKeys = new WeakMap();
-  let nextEditorKey = 0;
+  const draftStarts = new Map();
+  let draftManager, originalForHost, managedForHost, loadingDraftManager, blockedDraft;
+  let composerQueries, composerCacheView;
+
+  function refreshComposerQueries() {
+    if (!composerQueries || !currentView || currentView.key !== state.viewKey ||
+        currentView.threadId !== state.threadId) return;
+    const next = { session: state.nonce, profile: state.chatId, revision: state.chatSettingsRevision };
+    const previous = composerCacheView;
+    composerCacheView = next;
+    if (previous?.session === next.session && previous.profile === next.profile &&
+        (!previous.revision || previous.revision === next.revision)) return;
+
+    // Native Work caches config and models by host, not by managed connection. Reset the
+    // qualified local query families together so observers stop presenting the previous catalog.
+    composerQueries.resetQueries({ predicate: ({ queryKey: key }) => Array.isArray(key) && (
+      key[0] === 'user-saved-config' && key[1] === 'local' || key[2] === 'local' && (
+        key[0] === 'config' && ['read-response', 'layered-response', 'effective', 'layers'].includes(key[1]) ||
+        key[0] === 'models' && key[1] === 'list' && key[3] !== 'team')) }).catch(() => {});
+  }
+
+  function attachDraftManager() {
+    if (loadingDraftManager || draftManager && draftManager.forHost === managedForHost) return;
+    // Only the verified archive reaches this extension. The normal Work submit crosses to the
+    // native manager before thread/start and retains its native clientThreadId in these options.
+    loadingDraftManager = import('/assets/348410.f0081c7d18.js').then(({ __webpack_require__: require }) => {
+      if (disposed || !state) return;
+      const scope = require('bB0J').lv()?.scope;
+      const manager = scope?.get(require('Dgwo').p);
+      const descriptor = manager && Object.getOwnPropertyDescriptor(manager, 'forHost');
+      if (!descriptor?.writable || typeof descriptor.value !== 'function' ||
+          typeof scope?.queryClient?.resetQueries !== 'function') return;
+      const original = descriptor.value;
+      const proxies = new WeakMap();
+      const wrap = function (host) {
+        const client = Reflect.apply(original, this, arguments);
+        if (host !== 'local' || !client || typeof client.startConversation !== 'function') return client;
+        if (!proxies.has(client)) proxies.set(client, new Proxy(client, {
+          get(target, method) {
+            const value = Reflect.get(target, method, target);
+            if (method !== 'startConversation') return value;
+            return function (params, options) {
+              const draftId = nativeDraftId(options?.clientThreadId);
+              const grant = draftStarts.get(draftId);
+              if (!state || manager.forHost !== wrap || blockedDraft === draftId || !grant || grant.used ||
+                  awaitingDefault && grant.followsDefault ||
+                  !params || params.config != null && (typeof params.config !== 'object' || Array.isArray(params.config)))
+                return Reflect.apply(value, target, arguments);
+              grant.used = true;
+              return Reflect.apply(value, target, [{ ...params, config: { ...params.config,
+                [draftStartField]: { draftId, ticket: grant.ticket } } }, options]);
+            };
+          },
+        }));
+        return proxies.get(client);
+      };
+      manager.forHost = wrap;
+      draftManager = manager;
+      originalForHost = original;
+      managedForHost = wrap;
+      composerQueries = scope.queryClient;
+      mount();
+    }).catch(() => {}).finally(() => { loadingDraftManager = null; });
+  }
 
   function readComposer() {
     const editor = one('main [data-codex-composer][contenteditable=true]');
     if (!editor) return null;
     const bar = editor.closest('[data-composer-footer-responsive]');
-    if (!bar || !one('[data-selected-reasoning-effort]', bar)) return null;
+    if (!bar || !visible(bar)) return null;
 
+    // The native picker needs the chat scope to load, so its presence cannot qualify that scope.
     // The Work window uses a memory router. The same location provider supplies the native
     // editor and its thread route even though the window URL remains app://-/index.html.
-    let local = false, draft = null;
+    let local = false, route = null;
     const conversations = [];
+    const drafts = new Set();
     for (let node = fiber(editor), depth = 0; node && depth < 160; node = node.return, depth++) {
       const props = node.memoizedProps;
       if (props?.executionTargetHostId === 'local') local = true;
-      if (typeof props?.browserConversationId === 'string' && /^[a-z0-9_-]{1,41}$/i.test(props.browserConversationId))
-        draft ??= props.browserConversationId;
+      const draftId = nativeDraftId(props?.browserConversationId) ?? nativeDraftId(props?.clientThreadId);
+      if (draftId) drafts.add(draftId);
       if (props && Object.hasOwn(props, 'conversationId')) {
         const id = props.conversationId;
         if (id === null || typeof id === 'string' && guid.test(id))
@@ -55,17 +125,16 @@
       const path = location.pathname;
       const id = typeof path === 'string' && path.startsWith('/local/') ? path.slice(7) : null;
       if (path === '/' || (id && guid.test(id)))
-        return { bar, key: location.key, threadId: id?.toLowerCase() || null };
+        route ??= { bar, key: location.key, threadId: id?.toLowerCase() || null };
     }
     // Work's local editor can sit outside the router. Its native composer providers carry
     // a matching conversation ID (or an explicit null for a draft) under the local host.
-    if (local && conversations.length >= 2 && conversations.every(id => id === conversations[0])) {
-      const threadId = conversations[0];
-      if (threadId) return { bar, key: threadId, threadId };
-      if (!editorKeys.has(editor)) editorKeys.set(editor, 'draft-' + ++nextEditorKey);
-      return { bar, key: draft ? 'draft-' + draft : editorKeys.get(editor), threadId: null };
-    }
-    return null;
+    const localScope = local && conversations.length >= 2 && conversations.every(id => id === conversations[0]);
+    const threadId = route?.threadId ?? (localScope ? conversations[0] : null);
+    if (threadId) return { bar, key: route?.key ?? threadId, threadId };
+    if ((!route && !localScope) || drafts.size !== 1) return null;
+    const [draftId] = drafts;
+    return { bar, key: 'draft-' + draftId, threadId: null, draftId };
   }
 
   function readFooter() {
@@ -96,14 +165,38 @@
   }
 
   function submit(kind, fields = {}) {
-    if (!state?.nonce || action) return false;
+    if (!state?.nonce || action || kind === 'default' && awaitingDefault) return false;
     action = { kind, nonce: state.nonce, revision: state.revision, page: state.page, ...fields };
+    if (kind === 'draft') blockedDraft = currentView?.draftId;
+    if (kind === 'default' && fields.profile !== state.defaultId) {
+      awaitingDefault = true;
+      publishUsageScope(null);
+    }
     return true;
   }
 
-  function closeDialog() {
+  function profileActionScope(scope) {
+    if (!state) return null;
+    if (scope === 'global') return !awaitingDefault && guid.test(state.defaultId)
+      ? { scope, profile: state.defaultId } : null;
+    if (!currentView || currentView.key !== state.viewKey || currentView.threadId !== state.threadId || !guid.test(state.chatId))
+      return null;
+    return { scope, profile: state.chatId, viewKey: currentView.key, threadId: currentView.threadId };
+  }
+
+  function publishUsageScope(value) {
+    const root = document.documentElement;
+    const scope = typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : null;
+    if (root.getAttribute(usageScopeAttribute) === scope) return;
+    if (scope) root.setAttribute(usageScopeAttribute, scope);
+    else root.removeAttribute(usageScopeAttribute);
+    window.dispatchEvent(new Event(usageScopeChanged));
+  }
+
+  function closeDialog(cancelDefaults = true) {
     if (!dialog) return;
-    const opener = dialog.opener;
+    const { opener, defaultsRequestId } = dialog;
+    if (cancelDefaults && defaultsRequestId) submit('close-defaults', { requestId: defaultsRequestId });
     dialog.node.remove();
     dialog = null;
     if (opener?.isConnected) opener.focus();
@@ -147,18 +240,23 @@
       }
     });
     const files = makeButton(text('Profile folder', 'Папка профиля'), () => {
-      if (scope === 'global') submit('files', { scope });
-      else if (currentView) submit('files', { scope, viewKey: currentView.key, threadId: currentView.threadId });
+      const target = profileActionScope(scope);
+      if (target) submit('files', target);
     });
     const defaults = makeButton(text('Save profile defaults…', 'Сохранить настройки профиля…'), () => {
-      if (scope === 'global') submit('defaults', { scope });
-      else if (currentView) submit('defaults', { scope, viewKey: currentView.key, threadId: currentView.threadId });
+      const target = profileActionScope(scope);
+      const requestId = crypto.randomUUID();
+      if (target && submit('defaults', { ...target, requestId })) {
+        dialog.defaultsRequestId = requestId;
+        dialog.defaultsError = null;
+        renderDialog();
+      }
     });
     const followDefault = makeButton(text('Follow default', 'Как по умолчанию'), () => {
       if (scope === 'chat' && currentView && !currentView.threadId)
         submit('draft', { profile: null, viewKey: currentView.key });
     });
-    const close = makeButton(text('Close', 'Закрыть'), closeDialog);
+    const close = makeButton(text('Close', 'Закрыть'), () => closeDialog());
     nav.append(apply, files, defaults, followDefault, close);
     const pages = document.createElement('div');
     pages.className = 'flex gap-2';
@@ -172,8 +270,8 @@
   }
 
   function showDefaults(settings) {
-    const opener = dialog?.opener;
-    closeDialog();
+    const { opener, scope } = dialog;
+    closeDialog(false);
     const node = document.createElement('dialog');
     node.setAttribute(dialogMarker, 'defaults');
     node.style.background = 'Canvas';
@@ -182,6 +280,7 @@
     const title = document.createElement('h2');
     title.textContent = text('Defaults for ', 'Настройки профиля ') + settings.label;
     title.className = 'mb-2 text-sm font-semibold';
+    node.setAttribute('aria-label', title.textContent);
     const model = document.createElement('select');
     const effort = document.createElement('select');
     model.setAttribute('aria-label', text('Model', 'Модель'));
@@ -200,10 +299,7 @@
     fillEffort();
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
-    const close = makeButton(text('Close', 'Закрыть'), () => {
-      submit('close-defaults');
-      closeDialog();
-    });
+    const close = makeButton(text('Close', 'Закрыть'), () => closeDialog());
     const apply = makeButton(text('Save defaults', 'Сохранить настройки'), async button => {
       if (!model.value) return;
       button.disabled = true;
@@ -219,7 +315,7 @@
     node.append(title, controls, status);
     node.addEventListener('close', () => { if (dialog?.node === node) closeDialog(); }, { once: true });
     document.body.appendChild(node);
-    dialog = { node, opener, scope: 'defaults', status };
+    dialog = { node, opener, scope: 'defaults', defaultsScope: scope, defaultsRequestId: settings.requestId, status };
     node.showModal();
     model.focus();
   }
@@ -256,19 +352,28 @@
     node.className = 'fixed m-auto max-w-[460px] rounded-xl border p-4 shadow-xl';
     const notice = document.createElement('p');
     notice.textContent = text(
-      'Change this chat’s connection and allow the selected provider to receive its conversation context on future requests?',
-      'Сменить подключение чата и разрешить новому провайдеру получать его контекст при последующих запросах?');
+      'Allow the selected provider to receive this chat’s context on future requests? If a new session is needed, the original will be archived and this chat’s link will still work.',
+      'Разрешить выбранному провайдеру получать контекст этого чата при последующих запросах? Если понадобится новая сессия, исходная будет архивирована, а ссылка на чат продолжит работать.');
     const name = document.createElement('strong');
     name.textContent = label;
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
-    const confirm = makeButton(text('Change connection', 'Сменить подключение'), () =>
-      submit('replace', { profile, viewKey: view.key, threadId: view.threadId }));
+    const confirm = makeButton(text('Change connection', 'Сменить подключение'), () => {
+      if (dialog?.node !== node || dialog.requestId) return;
+      const requestId = crypto.randomUUID();
+      if (!submit('replace', { profile, viewKey: view.key, threadId: view.threadId, requestId })) return;
+      dialog.requestId = requestId;
+      confirm.disabled = cancel.disabled = true;
+      setLabel(status, text('Changing connection…', 'Подключение меняется…'));
+    });
     const cancel = makeButton(text('Cancel', 'Отмена'), closeDialog);
+    node.addEventListener('cancel', event => {
+      if (dialog?.node === node && dialog.requestId) event.preventDefault();
+    });
     node.addEventListener('close', () => { if (dialog?.node === node) closeDialog(); }, { once: true });
     node.append(notice, name, status, cancel, confirm);
     document.body.appendChild(node);
-    dialog = { node, opener, scope: 'consent', status };
+    dialog = { node, opener, scope: 'consent', status, confirm, cancel };
     node.showModal();
     cancel.focus();
   }
@@ -276,6 +381,18 @@
   function renderDialog() {
     if (!dialog || !state) return;
     if (dialog.scope === 'defaults') return;
+    if (dialog.scope === 'consent') {
+      const reply = state.replacement;
+      if (!dialog.requestId || reply?.requestId !== dialog.requestId) return;
+      if (reply.succeeded) {
+        closeDialog();
+      } else {
+        dialog.requestId = null;
+        dialog.confirm.disabled = dialog.cancel.disabled = false;
+        setLabel(dialog.status, reply.message || text('Connection change unavailable.', 'Смена подключения недоступна.'));
+      }
+      return;
+    }
     const configuration = dialog.scope === 'global' ? state.defaultConfiguration : state.chatConfiguration;
     const statusText = ({
       Current: text('Configuration verified', 'Конфигурация проверена'),
@@ -284,7 +401,8 @@
       BindingChanged: text('Connection changed', 'Подключение изменилось'),
       RuntimeUnverified: text('Connection is unverified', 'Подключение не подтверждено'),
     })[configuration];
-    setLabel(dialog.status, state.message || (state.total === 0 ? text(
+    setLabel(dialog.status, dialog.defaultsError || (dialog.defaultsRequestId ? text('Loading settings…', 'Загрузка настроек…') :
+      state.message) || (state.total === 0 ? text(
       'Enable a connection in Control Center to start new work.',
       'Включите подключение в Control Center, чтобы начать новую задачу.') : statusText || ''));
     if (!dialog.list) return;
@@ -307,8 +425,9 @@
     dialog.previous.hidden = state.page === 0;
     dialog.next.hidden = !state.more;
     dialog.apply.disabled = state.total === 0 || (dialog.scope !== 'global' && state.busy);
-    dialog.files.disabled = !selected;
-    dialog.defaults.disabled = !selected;
+    const actionable = profileActionScope(dialog.scope) !== null;
+    dialog.files.disabled = !actionable;
+    dialog.defaults.disabled = !actionable || !!dialog.defaultsRequestId;
     dialog.followDefault.hidden = dialog.scope !== 'chat' || !currentView || !!currentView.threadId || !draftPin;
   }
 
@@ -321,15 +440,32 @@
       currentView = view;
       if (draftPin?.key !== view?.key || view?.threadId) draftPin = null;
       if (dialog?.scope === 'chat' || dialog?.scope === 'consent') closeDialog();
-      if (dialog?.scope === 'defaults') closeDialog();
+      if (dialog?.scope === 'defaults' && dialog.defaultsScope === 'chat') closeDialog();
     } else currentView = view;
+    refreshComposerQueries();
 
     if (profile?.parentElement) {
       footer ??= makeButton('', button => showDialog('global', button));
       footer.setAttribute(marker, 'global');
-      setLabel(footer, text('Default', 'По умолчанию') + ': ' + (state.defaultLabel || text('Choose connection', 'Выбрать подключение')));
-      if (footer.parentElement !== profile.parentElement || footer.previousElementSibling !== profile)
-        profile.after(footer);
+      footer.setAttribute('aria-haspopup', 'dialog');
+      const label = text('Default', 'По умолчанию') + ': ' + (state.defaultLabel || text('Choose connection', 'Выбрать подключение'));
+      setLabel(footer, label);
+      footer.title = label;
+
+      // The native profile button already fills the footer row. Keep it intact and give the
+      // selector its own line; the rule applies only while the owned button is mounted there.
+      if (!footerLayout) {
+        footerLayout = document.createElement('style');
+        footerLayout.textContent = `
+          :has(> button[${marker}="global"]) { flex-wrap: wrap; }
+          button[${marker}="global"] {
+            flex: 0 0 100%; min-inline-size: 0; max-inline-size: 100%; box-sizing: border-box;
+            text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+          }`;
+        document.head.appendChild(footerLayout);
+      }
+      if (footer.parentElement !== profile.parentElement || footer.nextElementSibling !== profile)
+        profile.before(footer);
 
       const controls = profile.getAttribute('aria-controls');
       const nativeMenu = controls && document.getElementById(controls);
@@ -343,6 +479,7 @@
       footer?.remove();
       menuRow?.remove();
     }
+    publishUsageScope(!awaitingDefault && footer?.isConnected ? state.usageScope : null);
 
     if (view) {
       if (!composer) {
@@ -352,7 +489,7 @@
       const relevant = view.key === state.viewKey && view.threadId === state.threadId;
       setLabel(composer, text('Chat', 'Чат') + ': ' + (relevant && state.chatLabel
         ? state.chatLabel : text('Choose connection', 'Выбрать подключение')));
-      composer.disabled = !relevant;
+      composer.disabled = !relevant || !!view.draftId && !(draftManager && draftManager.forHost === managedForHost);
       move(composer, view.bar);
     } else composer?.remove();
     renderDialog();
@@ -365,12 +502,19 @@
     attributeFilter: ['aria-controls', 'data-state'] });
 
   function clear() {
-    closeDialog();
+    publishUsageScope(null);
+    closeDialog(false);
     footer?.remove();
     composer?.remove();
     menuRow?.remove();
     state = null;
     action = null;
+    awaitingDefault = false;
+    blockedDraft = null;
+    draftStarts.clear();
+    if (draftManager && draftManager.forHost === managedForHost) draftManager.forHost = originalForHost;
+    draftManager = originalForHost = managedForHost = null;
+    composerQueries = composerCacheView = null;
   }
 
   return {
@@ -379,21 +523,48 @@
       mount();
       const request = action;
       action = null;
-      return { context: currentView ? { key: currentView.key, threadId: currentView.threadId } : null,
+      return { context: currentView ? { key: currentView.key, threadId: currentView.threadId, draftId: currentView.draftId } : null,
         request, anchored: !!footer?.isConnected, composer: !!composer?.isConnected,
         connected: typeof window.electronBridge?.sendMessageFromView === 'function' };
     },
     update(next) {
       if (disposed || !next || !Array.isArray(next.profiles) || next.profiles.length > 40) return;
+      if (state && state.nonce !== next.nonce) {
+        closeDialog(false);
+        action = null;
+        blockedDraft = null;
+        draftStarts.clear();
+      }
+      // The host reads the action and responds in order on this renderer connection.
+      if (!action) awaitingDefault = false;
       state = next;
+      const grant = next.draftStart;
+      if (guid.test(grant?.draftId) && next.viewKey === 'draft-' + grant.draftId && /^[0-9a-f]{32}$/.test(grant.ticket)) {
+        if (blockedDraft === grant.draftId && !action) blockedDraft = null;
+        if (draftStarts.get(grant.draftId)?.ticket !== grant.ticket) {
+          if (draftStarts.size >= 16 && !draftStarts.has(grant.draftId)) draftStarts.delete(draftStarts.keys().next().value);
+          draftStarts.set(grant.draftId, { ticket: grant.ticket, used: false, followsDefault: next.draftProfile == null });
+        }
+      } else if (next.viewKey?.startsWith('draft-')) {
+        draftStarts.delete(next.viewKey.slice(6));
+        if (blockedDraft === next.viewKey.slice(6) && !action) blockedDraft = null;
+      }
       draftPin = next.draftProfile ? { key: next.viewKey, profile: next.draftProfile } : null;
       clearTimeout(disconnectTimer);
       disconnectTimer = setTimeout(clear, 12000);
       mount();
-      if (next.defaults && next.defaults.ticket !== shownDefaults) {
-        shownDefaults = next.defaults.ticket;
-        showDefaults(next.defaults);
-      } else if (!next.defaults && dialog?.scope === 'defaults') closeDialog();
+      attachDraftManager();
+      const reply = next.defaults;
+      if (dialog?.scope === 'defaults') {
+        if (reply?.requestId !== dialog.defaultsRequestId) closeDialog(false);
+      } else if (reply && dialog?.defaultsRequestId === reply.requestId) {
+        if (reply.ticket) showDefaults(reply);
+        else {
+          dialog.defaultsRequestId = null;
+          dialog.defaultsError = reply.error || text('Settings unavailable.', 'Настройки недоступны.');
+          renderDialog();
+        }
+      }
     },
     cleanup() {
       disposed = true;
@@ -401,6 +572,7 @@
       observer.disconnect();
       if (schedule) cancelAnimationFrame(schedule);
       clear();
+      footerLayout?.remove();
     }
   };
 })()

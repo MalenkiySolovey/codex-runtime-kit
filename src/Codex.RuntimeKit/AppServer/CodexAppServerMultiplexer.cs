@@ -43,6 +43,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     private readonly string _privateDirectory;
     private readonly Func<CodexMultiplexerProfile, CodexProfileRevision, string, CancellationToken,
         Task<ICodexMultiplexerProcess>> _startProcess;
+    private readonly Func<CodexThreadWriterIdentity, bool> _hasReplacementWriterExited;
     private readonly ConcurrentDictionary<Guid, ProfileEntry> _profiles;
     private readonly SemaphoreSlim _capacity;
     private readonly SemaphoreSlim _admissions = new(96, 96);
@@ -55,6 +56,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     private HashSet<Guid> _enabledProfiles;
     private Guid? _desktopThread;
     private Guid? _desktopDraftProfile;
+    private string? _desktopDraftId;
     private long _desktopViewRevision;
     private long _accountViewRevision;
     private DesktopClient? _desktop;
@@ -92,7 +94,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     internal CodexAppServerMultiplexer(CodexManagedWorkspace workspace, CodexProfileRevisionStore store,
         IEnumerable<CodexMultiplexerRegistration> profiles, Guid? defaultProfileId, string project, string privateDirectory,
         Func<CodexMultiplexerProfile, CodexProfileRevision, string, CancellationToken, Task<ICodexMultiplexerProcess>> startProcess,
-        int workerCapacity)
+        int workerCapacity, Func<CodexThreadWriterIdentity, bool>? hasReplacementWriterExited = null,
+        Func<string, CancellationToken, Task<ICodexMultiplexerProcess>>? startWorkspaceReader = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(workerCapacity, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(workerCapacity, 32);
@@ -104,6 +107,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         _project = Path.GetFullPath(project);
         _privateDirectory = Path.GetFullPath(privateDirectory);
         _startProcess = startProcess;
+        _hasReplacementWriterExited = hasReplacementWriterExited ?? CodexProcessLifecycle.HasNativeWriterExited;
+        _startWorkspaceReader = startWorkspaceReader;
         _capacity = new(workerCapacity, workerCapacity);
         var index = IndexRegistrations(profiles);
         _profiles = new(index.Select(pair => KeyValuePair.Create(pair.Key, new ProfileEntry(this, pair.Value))));
@@ -145,42 +150,75 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             throw new CodexMultiplexerException("The selected thread has no verified connection.");
         lock (_selection)
         {
-            if (_desktopThread == threadId && _desktopDraftProfile is null) return;
+            if (_desktopThread == threadId && _desktopDraftProfile is null && _desktopDraftId is null) return;
             _desktopThread = threadId;
             _desktopDraftProfile = null;
+            _desktopDraftId = null;
             _desktopViewRevision++;
         }
     }
 
     /// <summary>Updates the owned Desktop's explicit composer scope. A draft can be pinned before it has a native ID.</summary>
-    public void SetDesktopComposer(Guid connectionId, long admissionRevision, Guid? threadId, Guid? draftProfileId)
+    public void SetDesktopComposer(Guid connectionId, long admissionRevision, Guid? threadId, Guid? draftProfileId) =>
+        SetDesktopComposer(connectionId, admissionRevision, threadId, draftProfileId, null);
+
+    internal void SetDesktopComposer(Guid connectionId, long admissionRevision, Guid? threadId, Guid? draftProfileId, string? draftId,
+        bool restoreDraftPin = false)
     {
         lock (_selection)
         {
             VerifyMembershipRevision(admissionRevision);
-            if (Volatile.Read(ref _desktop) is not { Initialized: true } client || client.Id != connectionId)
+            if (!OwnsDesktopConnection(connectionId))
                 throw new CodexMultiplexerException("The selected Desktop connection is no longer active.");
-            if (threadId is { } thread && (draftProfileId is not null || _bindings.Find(thread) is null))
+            if (threadId is { } thread && (draftProfileId is not null || draftId is not null || _bindings.Find(thread) is null))
                 throw new CodexMultiplexerException("The selected chat has no verified owner.");
-            if (draftProfileId is { } profile) RequireEnabled(profile);
-            if (_desktopThread == threadId && _desktopDraftProfile == draftProfileId) return;
+            if (draftId is not null && !IsDesktopDraftId(draftId))
+                throw new CodexMultiplexerException("The selected draft identity is invalid.");
+            if (draftProfileId is { } profile)
+            {
+                // Restoring a known pin lets the UI display a disabled profile without granting execution.
+                if (restoreDraftPin && draftId is not null) _ = GetProfile(profile);
+                else RequireEnabled(profile);
+            }
+            if (_desktopThread == threadId && _desktopDraftProfile == draftProfileId && _desktopDraftId == draftId) return;
+            if (_desktopDraftId == draftId && draftId is not null && _desktopDraftProfile != draftProfileId &&
+                _desktopDraftStarts.TryGetValue(draftId, out var previous) && !previous.Claimed)
+                _desktopDraftStarts.Remove(draftId);
             _desktopThread = threadId;
             _desktopDraftProfile = draftProfileId;
+            _desktopDraftId = draftId;
             _desktopViewRevision++;
         }
     }
 
-    public CodexProfileRevisionStatus? ReadRevisionStatus(Guid profileId) =>
-        _profiles.TryGetValue(profileId, out var entry) && entry.RevisionStatus is not null ? GetRevision(profileId) : null;
-
-    public CodexThreadBinding? FindThreadOwner(Guid threadId) => _bindings.Find(threadId);
-
-    public CodexProfileRevisionStatus GetRevision(Guid profileId)
+    /// <summary>Reads the selected default's prepared revision, if any, without opening the connection.</summary>
+    public CodexProfileRevisionStatus? ReadDefaultRevisionStatus()
     {
-        var entry = GetProfile(profileId);
-        var status = entry.RevisionStatus ??
-            throw new CodexMultiplexerException("The selected connection has not been opened yet.");
-        if (Volatile.Read(ref entry.Worker) is { } worker)
+        Guid profile;
+        long generation;
+        lock (_selection)
+        {
+            profile = _defaultProfile;
+            generation = _membershipRevision;
+        }
+
+        // A worker can report an idle boundary while holding its own state lock.
+        var status = ReadRevisionStatus(profile);
+        lock (_selection) return _membershipRevision == generation ? status : null;
+    }
+
+    public CodexProfileRevisionStatus? ReadRevisionStatus(Guid profileId) =>
+        _profiles.TryGetValue(profileId, out var entry) ? ReadRevisionStatus(entry) : null;
+
+    public CodexThreadBinding? FindThreadOwner(Guid threadId) => _bindings.Find(_bindings.CurrentNativeIdOf(threadId));
+
+    public CodexProfileRevisionStatus GetRevision(Guid profileId) => ReadRevisionStatus(GetProfile(profileId)) ??
+        throw new CodexMultiplexerException("The selected connection has not been opened yet.");
+
+    private static CodexProfileRevisionStatus? ReadRevisionStatus(ProfileEntry entry)
+    {
+        var status = entry.RevisionStatus;
+        if (status is not null && Volatile.Read(ref entry.Worker) is { } worker)
         {
             if (worker.AuthorizationRejected) return status with { State = CodexProfileRevisionState.BindingChanged };
             if (!worker.IsConnected) return status with { State = CodexProfileRevisionState.RuntimeUnverified };
@@ -190,9 +228,21 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
 
     public CodexProfileFiles? GetProfileFiles(Guid profileId) => GetProfile(profileId).Files;
 
+    internal CodexProfileFiles GetDesktopProfileFiles(Guid connection, long admissionRevision, Guid profileId,
+        Guid? threadId, string? draftId, bool composer)
+    {
+        lock (_selection)
+        {
+            if (!OwnsDesktopConnection(connection) || (composer ? _desktopDraftId != draftId : threadId is not null || draftId is not null))
+                throw new CodexMultiplexerException("The profile view is no longer active.");
+            CheckPresentationScope(profileId, threadId, admissionRevision, composer, allowDisabled: composer && threadId is not null);
+            return GetProfileFiles(profileId) ?? throw new CodexMultiplexerException("The selected view has no connection folder.");
+        }
+    }
+
     public CodexMultiplexerExecutionStatus? GetExecution(Guid threadId) =>
-        _bindings.Find(threadId) is { } binding && _profiles.TryGetValue(binding.ProfileId, out var entry)
-            ? Volatile.Read(ref entry.Worker)?.DescribeExecution(threadId) : null;
+        FindThreadOwner(threadId) is { } binding && _profiles.TryGetValue(binding.ProfileId, out var entry)
+            ? Volatile.Read(ref entry.Worker)?.DescribeExecution(binding.ThreadId) : null;
 
     public IReadOnlyList<CodexMultiplexerWorkerStatus> GetWorkers() =>
         _profiles.Values.Select(entry => Volatile.Read(ref entry.Worker)).OfType<Worker>().Select(worker => worker.Status).ToArray();
@@ -219,9 +269,10 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                 await ReleaseWarmProcessAsync(entry).ConfigureAwait(false);
                 return;
             }
-            if (!worker.Native.HasExited && !await VerifyIdleAsync(worker, lifetime.Token).ConfigureAwait(false))
+            var exited = worker.Native.HasExited;
+            if (!exited && !await VerifyIdleAsync(worker, lifetime.Token, allowStoredGoals: true).ConfigureAwait(false))
                 throw new CodexMultiplexerException("The owning App Server has work or its state is unverified.");
-            await RetireWorkerAsync(entry).ConfigureAwait(false);
+            await RetireWorkerAsync(entry, recordIdleRetirement: !exited).ConfigureAwait(false);
             if (entry.RevisionStatus is not null) entry.Revisions.PermitRevalidationAfterOwnedExit();
         }
         finally { entry.Gate.Release(); }
@@ -247,7 +298,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     public async Task<JsonElement> RequestAsync(string method, JsonElement parameters = default,
         Guid? profileId = null, Guid? contextThreadId = null, CancellationToken cancellationToken = default)
     {
-        var response = await RouteAsync(method, parameters, profileId, contextThreadId, false, cancellationToken).ConfigureAwait(false);
+        var response = await RouteAsync(method, parameters, profileId, contextThreadId, cancellationToken).ConfigureAwait(false);
         if (Property(response, "error") is { ValueKind: JsonValueKind.Object } error)
             throw new CodexAppServerRpcException(ReadString(error, "message") ?? "The native App Server rejected the operation.",
                 Property(error, "code") is { ValueKind: JsonValueKind.Number } number && number.TryGetInt32(out var code) ? code : null,
@@ -256,38 +307,78 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     }
 
     private async Task<JsonElement> RouteAsync(string method, JsonElement parameters, Guid? explicitProfile, Guid? contextThread,
-        bool fromDesktop, CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Action<CodexThreadBinding>? trackDesktopOwner = null, Guid? desktopConnection = null,
+        Action<DesktopAccountPublication>? trackDesktopAccount = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (!_admissions.Wait(0)) throw new CodexMultiplexerException("The managed App Server request queue is full.");
-        try { return await AdmitAsync(method, parameters, explicitProfile, contextThread, fromDesktop, cancellationToken).ConfigureAwait(false); }
+        try
+        {
+            if (method is "thread/list" or "thread/loaded/list")
+            {
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
+                await _logicalViewGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+                try
+                {
+                    if (method == "thread/list") await RecoverLogicalListingOnStartAsync(lifetime.Token).ConfigureAwait(false);
+                    return await AdmitAsync(method, parameters, explicitProfile, contextThread, lifetime.Token, trackDesktopOwner,
+                        desktopConnection, trackDesktopAccount).ConfigureAwait(false);
+                }
+                finally { _logicalViewGate.Release(); }
+            }
+            if (Classify(method) is CodexRpcScope.Thread or CodexRpcScope.StartTurn or CodexRpcScope.ActiveTurn or CodexRpcScope.ScheduledWork &&
+                !IsStoredThreadRead(method) && ReadGuid(parameters, "threadId") is { } thread &&
+                _bindings.ReadLogicalThread(thread)?.Pending is not null)
+            {
+                if (!_logicalViewGate.Wait(0)) throw new CodexMultiplexerException("Wait for the chat replacement to finish.", true);
+                try { await RecoverLogicalReplacementAsync(thread, cancellationToken).ConfigureAwait(false); }
+                finally { _logicalViewGate.Release(); }
+                throw new CodexMultiplexerException("The chat changed during recovery. Review its current connection before retrying.");
+            }
+            return await AdmitAsync(method, parameters, explicitProfile, contextThread, cancellationToken, trackDesktopOwner, desktopConnection,
+                trackDesktopAccount).ConfigureAwait(false);
+        }
         finally { _admissions.Release(); }
     }
 
     private async Task<JsonElement> AdmitAsync(string method, JsonElement parameters, Guid? explicitProfile, Guid? contextThread,
-        bool fromDesktop, CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Action<CodexThreadBinding>? trackDesktopOwner, Guid? desktopConnection,
+        Action<DesktopAccountPublication>? trackDesktopAccount)
     {
-        if (fromDesktop && method == "config/batchWrite")
-            return await ApplyDesktopDefaultsAsync(parameters, cancellationToken).ConfigureAwait(false);
+        var fromDesktop = desktopConnection is not null;
+        if (desktopConnection is { } defaultsConnection && method == "config/batchWrite")
+            return await ApplyDesktopDefaultsAsync(defaultsConnection, parameters, cancellationToken).ConfigureAwait(false);
         var scope = Classify(method);
-        var thread = ReadGuid(parameters, "threadId");
+        var askedThread = ReadGuid(parameters, "threadId");
+        Guid? thread = askedThread is { } asked ? _bindings.CurrentNativeIdOf(asked) : null;
         var request = PrepareParameters(method, parameters);
+        if (thread is { } nativeId && thread != askedThread) request["threadId"] = nativeId.ToString("D");
+        if (method == "thread/list") TranslateLogicalFilters(request);
+        var draftStart = ClaimDesktopDraftStart(method, request, desktopConnection);
         var view = fromDesktop ? GetDesktopView() : default;
+        var accountView = fromDesktop && IsAccountPresentation(method);
+        if (accountView) trackDesktopAccount?.Invoke(new(view.AccountRevision, null, null));
         if (method == "thread/loaded/list")
             return await ListLoadedThreadsAsync(parameters, explicitProfile, cancellationToken).ConfigureAwait(false);
-        if (explicitProfile is null && ShouldUseWorkspaceReader(method, parameters, scope, thread, contextThread, fromDesktop))
-            return await ReadWorkspaceAsync(method, request, thread, cancellationToken).ConfigureAwait(false);
+        if (ShouldUseWorkspaceReader(method, parameters, thread, explicitProfile, contextThread, fromDesktop,
+                accountView ? view.DefaultProfile : null))
+        {
+            var saved = await ReadWorkspaceAsync(method, request, thread, cancellationToken).ConfigureAwait(false);
+            return thread is { } storedId ? ProjectLogicalFrame(saved, storedId) : saved;
+        }
         ProfileEntry entry;
+        CodexThreadBinding? routedBinding = null;
         switch (scope)
         {
             case CodexRpcScope.Workspace:
                 entry = ResolveWorkspaceReader(method, parameters);
                 break;
             case CodexRpcScope.NewThread:
-                entry = GetProfile(explicitProfile ?? (fromDesktop ? view.DraftProfile ?? view.DefaultProfile : DefaultProfileId));
+                entry = GetProfile(draftStart?.Profile ?? explicitProfile ??
+                    (fromDesktop ? view.DefaultProfile : DefaultProfileId));
                 break;
             case CodexRpcScope.Profile:
-                entry = ResolveView(method, explicitProfile, ref contextThread, fromDesktop, view);
+                entry = ResolveView(method, explicitProfile, ref contextThread, fromDesktop, view, out routedBinding);
                 break;
             case CodexRpcScope.ThreadRead:
             case CodexRpcScope.Thread:
@@ -295,10 +386,10 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             case CodexRpcScope.ActiveTurn:
             case CodexRpcScope.ScheduledWork:
                 if (thread is not { } id) throw new CodexMultiplexerException("A native thread ID is required.");
-                var binding = _bindings.Find(id);
-                if (binding is null && method != "thread/read")
+                routedBinding = _bindings.Find(id);
+                if (routedBinding is null && method != "thread/read")
                     throw new CodexMultiplexerException("The thread has unknown ownership and is read-only.");
-                entry = GetProfile(binding?.ProfileId ?? DefaultProfileId);
+                entry = GetProfile(routedBinding?.ProfileId ?? DefaultProfileId);
                 break;
             default:
                 throw new CodexMultiplexerException("This method has no verified scope on the managed App Server.");
@@ -313,9 +404,31 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         await entry.Gate.WaitAsync(lifetime.Token).ConfigureAwait(false);
         try
         {
-            if (fromDesktop && scope is CodexRpcScope.NewThread or CodexRpcScope.Profile)
+            if (draftStart is not null)
+                VerifyDesktopDraftStart(draftStart);
+            else if (fromDesktop && scope is CodexRpcScope.NewThread or CodexRpcScope.Profile)
                 VerifyDesktopView(method, view);
+            if (routedBinding is { } owner)
+            {
+                if (FindThreadOwner(owner.ThreadId) != owner)
+                    throw new CodexMultiplexerException("The chat's connection changed. Read its current owner before retrying.");
+                trackDesktopOwner?.Invoke(owner);
+            }
+            if (thread is { } requested && scope is CodexRpcScope.ThreadRead or CodexRpcScope.Thread or
+                CodexRpcScope.StartTurn or CodexRpcScope.ActiveTurn or CodexRpcScope.ScheduledWork)
+            {
+                if (routedBinding is null && _bindings.Find(requested) is not null)
+                    throw new CodexMultiplexerException("The chat's connection changed. Read its current owner before retrying.");
+                if (!IsStoredThreadRead(method))
+                {
+                    _bindings.RequireCurrentLogicalWriter(requested);
+                    VerifyReplacementResolved(requested);
+                }
+            }
             var enabled = IsProfileEnabled(entry.Id);
+            if (!enabled && entry.Worker is not { IsConnected: true } && thread is { } stored &&
+                routedBinding is not null && IsStoredThreadRead(method) && _startWorkspaceReader is not null)
+                return ProjectLogicalFrame(await ReadWorkspaceAsync(method, request, stored, lifetime.Token).ConfigureAwait(false), stored);
             if (!enabled &&
                 (entry.Worker is not { IsConnected: true } ||
                     method is not ("turn/interrupt" or "thread/read" or "thread/turns/list" or "thread/items/list" or
@@ -351,6 +464,11 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
 
                     var worker = await GetWorkerAsync(entry, lifetime.Token).ConfigureAwait(false);
                     responder = worker;
+                    if (accountView)
+                    {
+                        VerifyDesktopView(method, view);
+                        trackDesktopAccount?.Invoke(new(view.AccountRevision, entry, worker));
+                    }
                     if (scope == CodexRpcScope.Profile && contextThread is { } viewThread)
                         _bindings.Resolve(viewThread, worker.Revision);
                     if (method == "account/gatewayOAuth/read" && request["modelProvider"] is { } provider &&
@@ -362,6 +480,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                         await VerifyResumeBoundaryAsync(worker, resuming, lifetime.Token).ConfigureAwait(false);
                     if (thread is { } target && scope is (CodexRpcScope.StartTurn or CodexRpcScope.ScheduledWork) && !worker.IsSubscribed(target))
                         await EnsureSubscribedAsync(worker, target, lifetime.Token).ConfigureAwait(false);
+                    if (draftStart is not null)
+                        VerifyDesktopDraftStart(draftStart);
                     pending = await worker.SendRequestAsync(method, request, thread, scope, revisionLease, lifetime.Token).ConfigureAwait(false);
                     revisionLease = null;
                 }
@@ -380,7 +500,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         if (fromDesktop && scope == CodexRpcScope.Profile)
         {
             VerifyDesktopView(method, view);
-            if (!ReferenceEquals(responder, Volatile.Read(ref entry.Worker)))
+            if (!ReferenceEquals(responder, Volatile.Read(ref entry.Worker)) ||
+                (routedBinding is { } binding && FindThreadOwner(binding.ThreadId) != binding))
                 throw new CodexMultiplexerException("The selected connection reloaded. Read its current profile view.");
         }
         return method switch
@@ -388,7 +509,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             "thread/list" => OverlayLiveStatus(response),
             "model/list" when responder is not null => PublishModelCursor(responder, response),
             "getAuthStatus" or "config/read" => RedactCredentialFields(method, response),
-            _ => response,
+            _ => thread is { } returned ? ProjectLogicalFrame(response, returned) : response,
         };
     }
 
@@ -420,7 +541,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             _profiles.Values.Where(entry => Volatile.Read(ref entry.Worker)?.IsConnected == true).ToArray();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
         var pages = await Task.WhenAll(entries.Select(entry => ReadLoadedPageAsync(entry, cursor, limit, lifetime.Token))).ConfigureAwait(false);
-        var threads = pages.SelectMany(page => page.Threads).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        var threads = pages.SelectMany(page => page.Threads).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)
+            .Where(thread => string.CompareOrdinal(thread, cursor) > 0).ToArray();
         var next = threads.Length > limit || pages.Any(page => page.More) ? threads.Take(limit).LastOrDefault() : null;
         return JsonSerializer.SerializeToElement(new { result = new { data = threads.Take(limit).ToArray(), nextCursor = next } });
     }
@@ -437,27 +559,36 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             if (worker != entry.Worker || !worker.IsConnected)
                 throw new CodexMultiplexerException("The loaded-thread view changed. Request its first page.");
             var parameters = new JsonObject { ["cursor"] = cursor, ["limit"] = limit + 1 };
+            if (_bindings.ReadPendingLogicalReplacements().Count != 0 ||
+                worker.SnapshotSubscriptions().Any(id => _bindings.LogicalIdOf(id) != id))
+            {
+                // For aliases a native UUID cursor cannot be compared to a logical UUID cursor.
+                parameters["cursor"] = null;
+                parameters["limit"] = 257;
+            }
             pending = await worker.SendRequestAsync("thread/loaded/list", parameters, null, CodexRpcScope.Workspace,
                 null, token).ConfigureAwait(false);
         }
         finally { entry.Gate.Release(); }
         var result = Property(await AwaitResponseAsync(pending, token).ConfigureAwait(false), "result");
-        if (Property(result, "data") is not { ValueKind: JsonValueKind.Array } data || data.GetArrayLength() > limit + 1)
+        if (Property(result, "data") is not { ValueKind: JsonValueKind.Array } data || data.GetArrayLength() > Math.Max(257, limit + 1))
             throw new CodexMultiplexerException("An owned worker could not verify its loaded threads.");
         var threads = new List<string>();
         foreach (var item in data.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.String || !item.TryGetGuid(out var id))
                 throw new CodexMultiplexerException("An owned worker reported an invalid thread ID.");
-            if (_bindings.Find(id) is not { } binding || binding.ProfileId != entry.Id) continue;
+            if (_bindings.Find(id) is not { } binding || binding.ProfileId != entry.Id || FindThreadOwner(id) != binding) continue;
             _bindings.Resolve(id, worker.Revision);
-            threads.Add(id.ToString("D"));
+            threads.Add((binding.LogicalThreadId ?? id).ToString("D"));
         }
         return (threads.ToArray(), ReadString(result, "nextCursor") is not null);
     }
 
-    private ProfileEntry ResolveView(string method, Guid? explicitProfile, ref Guid? contextThread, bool fromDesktop, DesktopView view)
+    private ProfileEntry ResolveView(string method, Guid? explicitProfile, ref Guid? contextThread, bool fromDesktop, DesktopView view,
+        out CodexThreadBinding? binding)
     {
+        binding = null;
         var profile = explicitProfile ?? DefaultProfileId;
         if (fromDesktop)
         {
@@ -469,7 +600,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             }
         }
         if (contextThread is not { } thread) return GetProfile(profile);
-        var binding = _bindings.Find(thread) ?? throw new CodexMultiplexerException("The requested thread has unknown ownership.");
+        binding = FindThreadOwner(thread) ?? throw new CodexMultiplexerException("The requested thread has unknown ownership.");
+        contextThread = binding.ThreadId;
         if (explicitProfile is { } selected && selected != binding.ProfileId)
             throw new CodexMultiplexerException("The requested profile view does not own this thread.");
         return GetProfile(binding.ProfileId);
@@ -508,25 +640,33 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     {
         var data = Property(Property(response, "result"), "data");
         if (data.ValueKind != JsonValueKind.Array) return response;
-        var overlay = new Dictionary<int, JsonElement>();
-        var index = -1;
-        foreach (var thread in data.EnumerateArray())
+        var frame = JsonNode.Parse(response.GetRawText())!;
+        var projected = new JsonArray();
+        var seen = new HashSet<Guid>();
+        foreach (var row in data.EnumerateArray())
         {
-            index++;
-            if (ReadGuid(thread, "id") is not { } id || _bindings.Find(id) is not { } binding ||
-                !_profiles.TryGetValue(binding.ProfileId, out var profile)) continue;
-            var status = Volatile.Read(ref profile.Worker)?.ReadLiveStatus(id);
-            if (status.HasValue) overlay.Add(index, status.Value);
+            var node = JsonNode.Parse(row.GetRawText());
+            if (ReadGuid(row, "id") is { } id && node is JsonObject thread)
+            {
+                var binding = _bindings.Find(id);
+                var state = _bindings.ReadLogicalThread(id);
+                if (state is not null && state.CurrentNativeId != id || binding is null && IsStagedLogicalRow(row, id)) continue;
+                var logical = state?.LogicalThreadId ?? id;
+                if (!seen.Add(logical)) continue;
+                if (logical != id) ProjectThreadIdentity(thread, id, logical);
+                if (binding is not null && _profiles.TryGetValue(binding.ProfileId, out var profile) &&
+                    Volatile.Read(ref profile.Worker)?.ReadLiveStatus(id) is { } status)
+                    thread["status"] = JsonNode.Parse(status.GetRawText());
+            }
+            projected.Add(node);
         }
-        if (overlay.Count == 0) return response;
-        var frame = System.Text.Json.Nodes.JsonNode.Parse(response.GetRawText())!;
-        foreach (var (position, status) in overlay)
-            frame["result"]!["data"]![position]!["status"] = System.Text.Json.Nodes.JsonNode.Parse(status.GetRawText());
+        frame["result"]!["data"] = projected;
         return JsonSerializer.SerializeToElement(frame);
     }
 
-    private async Task EnsureSubscribedAsync(Worker worker, Guid thread, CancellationToken token)
+    private async Task EnsureSubscribedAsync(Worker worker, Guid thread, CancellationToken token, bool restoringReplacement = false)
     {
+        if (!restoringReplacement) _bindings.RequireNoPendingReplacement(thread);
         await VerifyResumeBoundaryAsync(worker, thread, token).ConfigureAwait(false);
         var resume = new JsonObject { ["threadId"] = thread.ToString("D"), ["excludeTurns"] = true };
         var pending = await worker.SendRequestAsync("thread/resume", resume, thread, CodexRpcScope.Thread, null, token).ConfigureAwait(false);
@@ -670,6 +810,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             var provider = CodexProfileConfiguration.ReadProvider(config);
             var scope = new CodexDesktopThreadScope(_bindings, revision, provider,
                 CodexProfileConfiguration.ReadModelSettings(config).Model, entry.WorkerId, multiplexed: true);
+            // A previous exit cannot attest to a writer that is about to accept native requests.
+            _bindings.InvalidateIdleRetirement(entry.Id);
             return new(this, native, socket, result, revision, entry.WorkerId, generation, scope, provider);
         }
         catch
@@ -695,10 +837,13 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             throw new NotSupportedException("The owned App Server reported a different protocol version.");
     }
 
-    private async Task RetireWorkerAsync(ProfileEntry entry, bool releaseSlot = true)
+    private async Task RetireWorkerAsync(ProfileEntry entry, bool releaseSlot = true, bool recordIdleRetirement = false)
     {
         if (entry.Worker is not { } worker) return;
+        var selections = recordIdleRetirement ? worker.Scope.SnapshotSelections() : null;
         await worker.DisposeAsync().ConfigureAwait(false);
+        if (!worker.Native.HasExited)
+            throw new CodexMultiplexerException("The writer process exit could not be confirmed.", true);
         Volatile.Write(ref entry.Worker, null);
         lock (_selection)
         {
@@ -710,6 +855,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             _capacity.Release();
             await entry.StopWatcherAsync().ConfigureAwait(false);
         }
+        if (selections is not null)
+            _bindings.RecordIdleRetirement(worker.Revision, worker.WriterIdentity, new(selections));
     }
 
     private async Task ObserveAsync(ProfileEntry entry, CancellationToken cancellationToken)
@@ -839,6 +986,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _desktopReady.TrySetCanceled();
         await _stop.CancelAsync().ConfigureAwait(false);
         try
         {

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Codex.RuntimeKit.AppServer;
 using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Lifecycle;
 
@@ -47,6 +48,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         var thread = ReadId(parameters, "threadId");
         if (thread is { } scoped && !Owns(scoped) && !(multiplexed && method == "thread/read" && bindings.Find(scoped) is null))
             return false;
+        if (!multiplexed && thread is { } candidate && !CodexMultiplexerProtocol.IsStoredThreadRead(method) &&
+            bindings.HasPendingReplacement(candidate)) return false;
         if ((method.StartsWith("thread/", StringComparison.Ordinal) || method.StartsWith("turn/", StringComparison.Ordinal) ||
             method == "review/start") && method is not ("thread/start" or "thread/list" or "thread/loaded/list") &&
             thread is null)
@@ -222,12 +225,12 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         lock (_sync) return new Dictionary<Guid, ModelSelection>(_selections);
     }
 
-    internal void RecordSelection(Guid thread, ModelSelection selection)
+    internal void RecordSelection(Guid thread, ModelSelection selection, bool replace = false)
     {
-        if (selection is { Model: null, Effort: null }) return;
+        if (!replace && selection is { Model: null, Effort: null }) return;
         lock (_sync)
         {
-            var previous = _selections.GetValueOrDefault(thread);
+            var previous = replace ? default : _selections.GetValueOrDefault(thread);
             if (multiplexed && _selections.Count >= 512 && !_selections.ContainsKey(thread))
                 _selections.Remove(_selections.Keys.First());
             _selections[thread] = new(selection.Model ?? previous.Model, selection.Effort ?? previous.Effort);

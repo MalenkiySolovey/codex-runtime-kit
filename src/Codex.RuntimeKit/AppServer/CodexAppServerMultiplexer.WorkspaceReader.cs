@@ -46,25 +46,30 @@ public sealed partial class CodexAppServerMultiplexer
         };
     }
 
-    private bool ShouldUseWorkspaceReader(string method, JsonElement parameters, CodexRpcScope scope, Guid? thread,
-        Guid? contextThread, bool fromDesktop)
+    private bool ShouldUseWorkspaceReader(string method, JsonElement parameters, Guid? thread, Guid? explicitProfile,
+        Guid? contextThread, bool fromDesktop, Guid? accountDefault)
     {
         if (_startWorkspaceReader is null) return false;
-        if (scope == CodexRpcScope.ThreadRead || method is "thread/goal/get" or "thread/queue/list")
+        if (IsStoredThreadRead(method))
         {
             if (thread is not { } id) return false;
             if (_bindings.Find(id) is { } binding)
+            {
+                if (explicitProfile is { } selected && binding.ProfileId != selected) return false;
+                if (_bindings.HasPendingReplacement(id) || _bindings.ReadLogicalThread(id)?.Pending is not null) return true;
                 return !IsProfileEnabled(binding.ProfileId) &&
                     (!_profiles.TryGetValue(binding.ProfileId, out var entry) || Volatile.Read(ref entry.Worker)?.IsConnected != true);
-            return method == "thread/read" && DefaultProfileId == Guid.Empty;
+            }
+            return explicitProfile is null && method == "thread/read" && DefaultProfileId == Guid.Empty;
         }
-        if (DefaultProfileId != Guid.Empty) return false;
+        if (explicitProfile is not null || (accountDefault ?? DefaultProfileId) != Guid.Empty) return false;
         return method switch
         {
             "thread/list" => Property(parameters, "currentAccountOnly").ValueKind != JsonValueKind.True,
             "project/list" or "project/read" or "threadSection/list" or "skills/list" or "hooks/list" or
                 "windowsSandbox/readiness" => true,
-            "getAuthStatus" or "account/read" or "account/gatewayOAuth/read" =>
+            "getAuthStatus" or "account/read" => contextThread is null,
+            "account/gatewayOAuth/read" =>
                 contextThread is null && (!fromDesktop || ReadDesktopThread() is null),
             _ => false,
         };
@@ -80,17 +85,11 @@ public sealed partial class CodexAppServerMultiplexer
     {
         if (method == "account/gatewayOAuth/read" && parameters["modelProvider"] is not null)
             throw new CodexMultiplexerException("Select an enabled connection before opening its gateway view.");
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
-        lifetime.CancelAfter(TimeSpan.FromSeconds(45));
-        if (!_workspaceReaderGate.Wait(0))
-            await _workspaceReaderGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
-        try
+        return await WithWorkspaceReaderAsync(async (control, token) =>
         {
-            var native = await GetWorkspaceReaderAsync(lifetime.Token).ConfigureAwait(false);
-            using var control = await CodexVerifiedNativeWorker.OpenControlAsync(native, lifetime.Token).ConfigureAwait(false);
             try
             {
-                var result = await control.RequestAsync(method, parameters, cancellationToken: lifetime.Token).ConfigureAwait(false);
+                var result = await control.RequestAsync(method, parameters, cancellationToken: token).ConfigureAwait(false);
                 if (method == "thread/read" && ReadThreadId(result) != thread)
                     throw new InvalidDataException("The workspace reader returned a different thread.");
                 var envelope = JsonSerializer.SerializeToElement(new { result });
@@ -105,6 +104,21 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 return JsonSerializer.SerializeToElement(new { error = new { code = exception.Code ?? -32600, message = exception.Message } });
             }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<T> WithWorkspaceReaderAsync<T>(Func<ICodexAppServerRequests, CancellationToken, Task<T>> read,
+        CancellationToken cancellationToken)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
+        lifetime.CancelAfter(TimeSpan.FromSeconds(45));
+        if (!_workspaceReaderGate.Wait(0))
+            await _workspaceReaderGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+        try
+        {
+            var native = await GetWorkspaceReaderAsync(lifetime.Token).ConfigureAwait(false);
+            using var control = await CodexVerifiedNativeWorker.OpenControlAsync(native, lifetime.Token).ConfigureAwait(false);
+            return await read(control, lifetime.Token).ConfigureAwait(false);
         }
         finally { _workspaceReaderGate.Release(); }
     }
