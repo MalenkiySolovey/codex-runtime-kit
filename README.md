@@ -4,7 +4,7 @@
 
 - Target framework: `net10.0`
 - Package ID: `Codex.RuntimeKit`
-- Package version: `0.1.0-preview.21`
+- Package version: `0.1.0-preview.22`
 - Dependencies: Esprima 3.0.6 and Tomlyn 2.10.1
 
 The library owns runtime discovery, the app-server transport, and Desktop app control. The host keeps account selection, credential storage, routing policy, application settings, UI, and application process registries.

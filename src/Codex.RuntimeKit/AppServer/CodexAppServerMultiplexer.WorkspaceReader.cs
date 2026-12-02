@@ -95,7 +95,7 @@ public sealed partial class CodexAppServerMultiplexer
                 var envelope = JsonSerializer.SerializeToElement(new { result });
                 return method switch
                 {
-                    "thread/list" => OverlayLiveStatus(envelope),
+                    "thread/list" => await ProjectThreadListAsync(envelope, token, control: control).ConfigureAwait(false),
                     "getAuthStatus" => RedactCredentialFields(method, envelope),
                     _ => envelope,
                 };

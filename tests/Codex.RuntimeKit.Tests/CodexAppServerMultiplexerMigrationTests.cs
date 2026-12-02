@@ -174,10 +174,16 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         Assert.Contains("turn/start", fixture.Methods(fixture.Source));
     }
 
-    [Fact]
-    public async Task LostForkReplyRecoversOnlyTheMarkedDestinationAfterWriterExit()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LostForkReplyRecoversOnlyTheMarkedDestinationAfterWriterExit(bool omitThreadLineageFromList)
     {
-        await using var fixture = new MigrationFixture(sourceApi: true, targetApi: true) { LoseForkReply = true };
+        await using var fixture = new MigrationFixture(sourceApi: true, targetApi: true)
+        {
+            LoseForkReply = true,
+            OmitThreadLineageFromList = omitThreadLineageFromList,
+        };
         var source = await fixture.StartThreadAsync();
 
         var failure = await Assert.ThrowsAsync<CodexMultiplexerException>(() => fixture.ReplaceAsync(source));
@@ -186,6 +192,12 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         var unknown = Assert.Single(fixture.SavedThreads, id => id != source);
         Assert.Null(fixture.Bindings.ReadLogicalThread(source)?.Pending?.DestinationId);
         Assert.False(fixture.IsArchived(unknown));
+
+        var unresolved = await fixture.Router.RequestAsync("thread/list", cancellationToken: fixture.Token);
+        Assert.Equal(source, ReadGuid(Assert.Single(unresolved.GetProperty("data").EnumerateArray()), "id"));
+        Assert.NotNull(fixture.Bindings.ReadLogicalThread(source)?.Pending);
+        Assert.False(fixture.IsArchived(unknown));
+
         await fixture.RestartAsync();
         var rows = await fixture.Router.RequestAsync("thread/list", cancellationToken: fixture.Token);
         Assert.Equal(source, ReadGuid(Assert.Single(rows.GetProperty("data").EnumerateArray()), "id"));
@@ -1077,6 +1089,7 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         public string[]? TargetModalities { get; set; } = ["text"];
         public int? ForkError { get; set; }
         public bool LoseForkReply { get; set; }
+        public bool OmitThreadLineageFromList { get; set; }
         public CodexManagedWorkspace Workspace { get; }
         public CodexThreadBindings Bindings { get; }
         public CodexThreadWriterIdentity? UnverifiableWriter { get; set; }
@@ -1199,7 +1212,7 @@ public sealed class CodexAppServerMultiplexerMigrationTests
                 () => profile == Target ? TargetCreationTimeOffset : 0,
                 profile == Guid.Empty, () => profile == Guid.Empty ? ReaderFault : ColdHistoryFault.None,
                 () => profile == Target ? ForkError : null, () => profile == Target && LoseForkReply,
-                () => profile == Target ? TargetModalities : ["text"]);
+                () => profile == Target ? TargetModalities : ["text"], () => OmitThreadLineageFromList);
             if (!_processes.TryGetValue(profile, out var processes))
                 _processes.Add(profile, processes = []);
             processes.Add(process);
@@ -1250,7 +1263,7 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         ConcurrentDictionary<Guid, NativeThread> threads, ConcurrentDictionary<Guid, int> writers,
         Func<bool> rejectUnsubscribe, Func<bool> rejectResume, Func<bool> changeHistory, Func<string, string> rolloutPath,
         Func<long> creationTimeOffset, bool neutral, Func<ColdHistoryFault> coldFault, Func<int?> forkError, Func<bool> loseForkReply,
-        Func<string[]?> inputModalities)
+        Func<string[]?> inputModalities, Func<bool> omitThreadLineageFromList)
         : ICodexMultiplexerProcess
     {
         private static int _nextProcessId = 50000;
@@ -1442,6 +1455,14 @@ public sealed class CodexAppServerMultiplexerMigrationTests
                 (providers.ValueKind != JsonValueKind.Array || providers.GetArrayLength() == 0 ||
                     providers.EnumerateArray().Any(value => value.ValueEquals(thread.ModelProvider))))
                 .Select(thread => ThreadBody(thread.Id)).ToArray();
+            if (omitThreadLineageFromList())
+                data = data.Select(row =>
+                {
+                    var projection = JsonSerializer.SerializeToNode(row)!.AsObject();
+                    projection.Remove("forkedFromId");
+                    projection.Remove("threadSource");
+                    return (object)projection;
+                }).ToArray();
             return new { data, nextCursor = (string?)null };
         }
 

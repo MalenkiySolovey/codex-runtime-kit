@@ -506,7 +506,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         }
         return method switch
         {
-            "thread/list" => OverlayLiveStatus(response),
+            "thread/list" => await ProjectThreadListAsync(response, lifetime.Token, native: responder?.Native).ConfigureAwait(false),
             "model/list" when responder is not null => PublishModelCursor(responder, response),
             "getAuthStatus" or "config/read" => RedactCredentialFields(method, response),
             _ => thread is { } returned ? ProjectLogicalFrame(response, returned) : response,
@@ -636,7 +636,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         }
     }
 
-    private JsonElement OverlayLiveStatus(JsonElement response)
+    private JsonElement OverlayLiveStatus(JsonElement response, HashSet<Guid>? stagedIds = null)
     {
         var data = Property(Property(response, "result"), "data");
         if (data.ValueKind != JsonValueKind.Array) return response;
@@ -650,7 +650,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             {
                 var binding = _bindings.Find(id);
                 var state = _bindings.ReadLogicalThread(id);
-                if (state is not null && state.CurrentNativeId != id || binding is null && IsStagedLogicalRow(row, id)) continue;
+                if (stagedIds?.Contains(id) == true ||
+                    state is not null && state.CurrentNativeId != id || binding is null && IsStagedLogicalRow(row, id)) continue;
                 var logical = state?.LogicalThreadId ?? id;
                 if (!seen.Add(logical)) continue;
                 if (logical != id) ProjectThreadIdentity(thread, id, logical);

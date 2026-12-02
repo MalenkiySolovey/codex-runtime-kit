@@ -80,6 +80,7 @@ public sealed partial class CodexAppServerMultiplexer
         await _logicalViewGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
+            _logicalListingMayHavePending = true;
             await RecoverLogicalReplacementAsync(threadId, token).ConfigureAwait(false);
             return await WithMigrationBoundaryAsync(threadId, targetProfileId, action, token).ConfigureAwait(false);
         }

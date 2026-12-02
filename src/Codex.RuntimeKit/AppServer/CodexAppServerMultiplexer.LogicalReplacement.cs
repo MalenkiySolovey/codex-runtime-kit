@@ -7,7 +7,12 @@ namespace Codex.RuntimeKit.AppServer;
 
 public sealed partial class CodexAppServerMultiplexer
 {
+    private const int MaxUnboundForkMetadataReads = 32;
+    private const string UnverifiedForkIdentities = "Native continuation identities could not be verified.";
+
+    // Accessed under the logical view gate. Successful listings need no journal scan once it is empty.
     private bool _logicalStartupRecovered;
+    private bool _logicalListingMayHavePending = true;
 
     public IReadOnlyList<CodexManagedThreadMigration> ReadThreadMigrationHistory(Guid threadId)
     {
@@ -34,6 +39,43 @@ public sealed partial class CodexAppServerMultiplexer
         if (state.History.Any(step => !step.Committed && step.TargetNativeId == native)) return true;
         return state.Pending is { } pending && pending.SourceNativeId == parent &&
             (pending.DestinationId == native || HasForkMarker(row, pending));
+    }
+
+    private async Task<JsonElement> ProjectThreadListAsync(JsonElement response, CancellationToken token,
+        ICodexMultiplexerProcess? native = null, ICodexAppServerRequests? control = null)
+    {
+        if (!_logicalListingMayHavePending || Property(Property(response, "result"), "data") is not { ValueKind: JsonValueKind.Array } rows)
+            return OverlayLiveStatus(response);
+
+        var pending = _bindings.ReadPendingLogicalReplacements();
+        _logicalListingMayHavePending = pending.Count != 0;
+        var staged = pending.Select(state => state.Pending).OfType<CodexLogicalReplacementIntent>()
+            .Where(intent => intent.ForkDispatched && !intent.Committed).ToArray();
+        var stagedIds = staged.Select(intent => intent.DestinationId).OfType<Guid>().ToHashSet();
+        var unresolved = staged.Where(intent => intent.DestinationId is null).ToLookup(intent => intent.TargetProvider, StringComparer.Ordinal);
+        if (unresolved.Count == 0) return OverlayLiveStatus(response, stagedIds);
+
+        var candidates = new Dictionary<Guid, string>();
+        foreach (var row in rows.EnumerateArray())
+        {
+            if (ReadGuid(row, "id") is not { } id || ReadString(row, "modelProvider") is not { } provider ||
+                !unresolved.Contains(provider) || _bindings.Find(id) is not null)
+                continue;
+            candidates.TryAdd(id, provider);
+            if (candidates.Count > MaxUnboundForkMetadataReads)
+                throw new CodexMultiplexerException(UnverifiedForkIdentities, true);
+        }
+        if (candidates.Count == 0) return OverlayLiveStatus(response, stagedIds);
+
+        using var ownedControl = control is null && native is not null
+            ? await CodexVerifiedNativeWorker.OpenControlAsync(native, token).ConfigureAwait(false) : null;
+        var reader = control ?? ownedControl ?? throw new CodexMultiplexerException(UnverifiedForkIdentities, true);
+        foreach (var (id, provider) in candidates)
+        {
+            var thread = await ReadLogicalForkMetadataAsync(reader, id, provider, token).ConfigureAwait(false);
+            if (unresolved[provider].Any(intent => HasForkMarker(thread, intent))) stagedIds.Add(id);
+        }
+        return OverlayLiveStatus(response, stagedIds);
     }
 
     private static string ForkMarker(CodexLogicalReplacementIntent intent) => $"ccc-provider-migration-{intent.TransactionId:N}";
@@ -381,8 +423,8 @@ public sealed partial class CodexAppServerMultiplexer
     private async Task<IReadOnlyList<JsonElement>> ReadUnboundLogicalForksAsync(ICodexAppServerRequests control,
         Guid source, string targetProvider, CancellationToken token)
     {
-        const string uncertain = "Native continuation identities could not be verified.";
         var forks = new List<JsonElement>();
+        var metadataReads = 0;
         string? cursor = null;
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         for (var page = 0; page < 8; page++)
@@ -397,20 +439,45 @@ public sealed partial class CodexAppServerMultiplexer
             }, cancellationToken: token).ConfigureAwait(false);
             if (Property(result, "data") is not { ValueKind: JsonValueKind.Array } data || data.GetArrayLength() > 100 ||
                 data.EnumerateArray().Any(row => ReadGuid(row, "id") is null))
-                throw new CodexMultiplexerException(uncertain, true);
-            forks.AddRange(data.EnumerateArray().Where(row => ReadGuid(row, "forkedFromId") == source &&
-                ReadGuid(row, "id") is { } id && _bindings.Find(id) is null));
+                throw new CodexMultiplexerException(UnverifiedForkIdentities, true);
+            foreach (var row in data.EnumerateArray())
+            {
+                var id = ReadGuid(row, "id")!.Value;
+                if (id == source || _bindings.Find(id) is not null ||
+                    (ReadGuid(row, "forkedFromId") is { } listedParent && listedParent != source))
+                    continue;
+
+                // Native list summaries can omit fork lineage. Check the exact stored ID without loading turns.
+                if (++metadataReads > MaxUnboundForkMetadataReads)
+                    throw new CodexMultiplexerException(UnverifiedForkIdentities, true);
+                var thread = await ReadLogicalForkMetadataAsync(control, id, targetProvider, token).ConfigureAwait(false);
+                if (ReadGuid(thread, "forkedFromId") == source)
+                    forks.Add(thread);
+            }
             var next = ReadString(result, "nextCursor");
             if (next is null)
             {
                 if (Property(result, "nextCursor").ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
-                    throw new CodexMultiplexerException(uncertain, true);
+                    throw new CodexMultiplexerException(UnverifiedForkIdentities, true);
                 return forks;
             }
-            if (!cursors.Add(next)) throw new CodexMultiplexerException(uncertain, true);
+            if (!cursors.Add(next)) throw new CodexMultiplexerException(UnverifiedForkIdentities, true);
             cursor = next;
         }
-        throw new CodexMultiplexerException(uncertain, true);
+        throw new CodexMultiplexerException(UnverifiedForkIdentities, true);
+    }
+
+    private static async Task<JsonElement> ReadLogicalForkMetadataAsync(ICodexAppServerRequests control, Guid id,
+        string provider, CancellationToken token)
+    {
+        var reply = await control.RequestAsync("thread/read", new { threadId = id, includeTurns = false },
+            cancellationToken: token).ConfigureAwait(false);
+        var thread = Property(reply, "thread");
+        if (ReadGuid(thread, "id") != id || ReadString(thread, "modelProvider") != provider ||
+            (ReadGuid(thread, "forkedFromId") is null &&
+                ReadString(thread, "threadSource")?.StartsWith("ccc-provider-migration-", StringComparison.Ordinal) == true))
+            throw new CodexMultiplexerException(UnverifiedForkIdentities, true);
+        return thread;
     }
 
     private async Task RecoverLogicalReplacementAsync(Guid thread, CancellationToken token)
