@@ -102,7 +102,10 @@ public sealed partial class CodexAppServerMultiplexer
             // Older journals do not store the value. Read the original archived row through native App Server.
             var archived = await reader.RequestAsync("thread/list", new
             {
-                archived = true, includedThreadIds = new[] { logical }, modelProviders = Array.Empty<string>(), limit = 2,
+                archived = true,
+                includedThreadIds = new[] { logical },
+                modelProviders = Array.Empty<string>(),
+                limit = 2,
             }, cancellationToken: token).ConfigureAwait(false);
             var rows = Property(archived, "data");
             sourceThread = rows.ValueKind == JsonValueKind.Array && rows.GetArrayLength() == 1 &&
