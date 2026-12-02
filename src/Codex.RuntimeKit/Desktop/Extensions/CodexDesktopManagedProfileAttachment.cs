@@ -17,7 +17,7 @@ public sealed class CodexDesktopManagedProfileAttachment
 {
     private const string ExtensionId = "ccc.managed-profiles";
     private const string ArchiveHash = "C524092E7DF40F372081771FE2AFE1B2FDF4920C6DF014C5432B4517A5330BA0";
-    internal const string ScriptHash = "FDF665AAE2A4BAC63D09E5F7B4693985FD11FC4ABF33070F338C1B6CFFC8986F";
+    internal const string ScriptHash = "9BEE41EDCD2E6BE87C72A6036A8D30FC917E06ED8F80165643CC9B82E19E020A";
     internal const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopManagedProfiles.js";
     private const string ActionUnavailable = "The selected profile action is unavailable.";
     private const int PageSize = 32;
@@ -44,7 +44,7 @@ public sealed class CodexDesktopManagedProfileAttachment
             return new(CodexDesktopExtensionResultState.Failed, "desktop.managed-profiles.resource-missing");
         using var reader = new StreamReader(resource);
         var source = (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).ReplaceLineEndings("\n");
-        var package = new CodexDesktopExtensionPackage(ExtensionId, new(1, 1), VerifiedVersion, VerifiedVersion, ScriptHash, source)
+        var package = new CodexDesktopExtensionPackage(ExtensionId, new(1, 2), VerifiedVersion, VerifiedVersion, ScriptHash, source)
         {
             RestorePayloadOnReload = false,
             RequiresProfileFolderToolbar = true,

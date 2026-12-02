@@ -213,6 +213,20 @@
     node.setAttribute('aria-label', scope === 'global' ? text('Default connection', 'Подключение по умолчанию')
       : text('Chat connection', 'Подключение чата'));
     node.addEventListener('close', () => { if (dialog?.node === node) closeDialog(); }, { once: true });
+    // Keep both halves of Escape inside the picker so the host cannot refocus its composer after close.
+    let escapePressed = false;
+    node.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || dialog?.node !== node) return;
+      event.preventDefault();
+      event.stopPropagation();
+      escapePressed = true;
+    }, true);
+    node.addEventListener('keyup', event => {
+      if (event.key !== 'Escape' || !escapePressed || dialog?.node !== node) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeDialog();
+    }, true);
     const label = document.createElement('h2');
     label.textContent = node.getAttribute('aria-label');
     label.className = 'mb-2 text-sm font-semibold';

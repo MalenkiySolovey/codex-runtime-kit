@@ -56,6 +56,12 @@ function setup(lang = 'en', { initialDraft, manager, queryClient } = {}) {
       showModal() { this.open = true; },
       focus() { focused = this; },
       click() { if (!this.disabled) listeners.get('click')?.({ stopPropagation() {} }); },
+      key(type, key, isComposing = false) {
+        const result = { prevented: false, stopped: false };
+        listeners.get(type)?.({ key, isComposing, preventDefault() { result.prevented = true; },
+          stopPropagation() { result.stopped = true; } });
+        return result;
+      },
       escape() {
         let prevented = false;
         listeners.get('cancel')?.({ preventDefault() { prevented = true; } });
@@ -138,6 +144,41 @@ test('does not require an already loaded native reasoning picker to scope the ch
   const view = setup();
   assert.equal(view.composer.disabled, false);
   assert.equal(view.composer.textContent, 'Chat: A');
+});
+
+test('profile picker consumes the whole Escape press and returns focus without invoking a host shortcut', () => {
+  const view = setup();
+  view.update({ defaultId: first, defaultLabel: 'A' });
+  for (const opener of [view.composer, view.button(view.footerRow, 'Default: A')]) {
+    opener.click();
+    const picker = view.dialog();
+    const unhandled = { prevented: false, stopped: false };
+    const handled = { prevented: true, stopped: true };
+    assert.equal(view.focused().tag, 'select');
+    assert.deepEqual(picker.key('keydown', 'ArrowDown'), unhandled);
+    assert.deepEqual(picker.key('keydown', 'Escape', true), unhandled);
+    assert.deepEqual(picker.key('keyup', 'Escape'), unhandled);
+    assert.deepEqual(picker.key('keydown', 'Escape'), handled);
+    assert.equal(view.dialog(), picker);
+    assert.deepEqual(picker.key('keyup', 'Escape'), handled);
+    assert.equal(view.dialog(), undefined);
+    assert.equal(view.focused(), opener);
+    assert.equal(view.action() ?? null, null);
+  }
+});
+
+test('a released Escape from a previous picker cannot close a new picker', () => {
+  const view = setup();
+  view.composer.click();
+  const previous = view.dialog();
+  previous.key('keydown', 'Escape');
+  view.button(previous, 'Close').click();
+  view.composer.click();
+  const current = view.dialog();
+  assert.notEqual(current, previous);
+  assert.equal(previous.key('keyup', 'Escape').prevented, false);
+  assert.equal(current.key('keyup', 'Escape').prevented, false);
+  assert.equal(view.dialog(), current);
 });
 
 test('folder and defaults actions use the displayed owner, not the pending menu choice', () => {
