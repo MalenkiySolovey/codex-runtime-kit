@@ -164,7 +164,7 @@ public sealed class CodexThreadBindingReplacementTests
         CodexThreadBinding Replace(CodexThreadBinding source, CodexProfileRevision target, Guid destination)
         {
             using var lease = bindings.AcquireThreadWriter(source.ThreadId, source.ProfileId);
-            var intent = bindings.BeginLogicalReplacement(source, target.ProfileId, "synthetic", Identity(2), lease);
+            var intent = bindings.BeginLogicalReplacement(source, target.ProfileId, "synthetic", Identity(2), originalCreatedAt: 1796169728L, lease);
             Assert.Equal(source.ThreadId, bindings.CurrentNativeIdOf(root));
             intent = bindings.RecordLogicalDestination(intent, destination, lease);
             Assert.Throws<InvalidOperationException>(() => bindings.CommitLogicalReplacement(intent, source, target, lease));
@@ -190,7 +190,7 @@ public sealed class CodexThreadBindingReplacementTests
         CodexLogicalReplacementIntent pending;
         using (var lease = bindings.AcquireThreadWriter(root, source.ProfileId))
         {
-            pending = bindings.BeginLogicalReplacement(original, Guid.NewGuid(), "synthetic", Identity(2), lease);
+            pending = bindings.BeginLogicalReplacement(original, Guid.NewGuid(), "synthetic", Identity(2), originalCreatedAt: 1796169728L, lease);
             pending = bindings.RecordLogicalDestination(pending, destination, lease);
             pending = bindings.ArmLogicalSourceArchive(pending, lease);
         }

@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Codex.RuntimeKit.AppServer;
 using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Lifecycle;
@@ -52,8 +53,11 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         Assert.Equal(thread, ReadGuid(row, "id"));
         Assert.Null(ReadGuid(row, "forkedFromId"));
         Assert.Equal("migration-fixture", ReadString(row, "name"));
+        var createdAt = history.GetProperty("thread").GetProperty("createdAt").GetInt64();
+        Assert.Equal(createdAt, row.GetProperty("createdAt").GetInt64());
         var continued = (await fixture.CallAsync("thread/read", binding.ThreadId)).GetProperty("thread");
         Assert.Equal(thread, ReadGuid(continued, "id"));
+        Assert.Equal(createdAt, continued.GetProperty("createdAt").GetInt64());
         Assert.True(JsonElement.DeepEquals(history.GetProperty("thread").GetProperty("turns"), continued.GetProperty("turns")));
         Assert.True(JsonElement.DeepEquals(goal, await fixture.CallAsync("thread/goal/get", thread)));
         Assert.DoesNotContain("turn/start", fixture.Methods(fixture.Source).Concat(fixture.Methods(fixture.Target)));
@@ -69,6 +73,7 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         await using var fixture = new MigrationFixture(sourceApi: true, targetApi: true);
         var first = await fixture.StartThreadAsync();
         fixture.SeedPortableCheckpoint(first);
+        var createdAt = (await fixture.CallAsync("thread/read", first)).GetProperty("thread").GetProperty("createdAt").GetInt64();
         var second = await fixture.ReplaceAsync(first);
         await fixture.RestartAsync();
 
@@ -86,11 +91,37 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         foreach (var alias in new[] { first, second.ThreadId, third.ThreadId })
         {
             Assert.Equal(third, fixture.Router.FindThreadOwner(alias));
-            Assert.Equal(first, ReadGuid((await fixture.CallAsync("thread/read", alias)).GetProperty("thread"), "id"));
+            var row = (await fixture.CallAsync("thread/read", alias)).GetProperty("thread");
+            Assert.Equal(first, ReadGuid(row, "id"));
+            Assert.Equal(createdAt, row.GetProperty("createdAt").GetInt64());
         }
         Assert.Equal(2, fixture.Router.ReadThreadMigrationHistory(first).Count);
         await fixture.CallAsync("turn/start", first);
         Assert.Equal(third.ThreadId, ReadThreadId(Assert.Single(fixture.Current(fixture.Source).Selections)));
+    }
+
+    [Fact]
+    public async Task ReplacementOfAnOlderMappingUsesTheOriginalArchivedCreationTime()
+    {
+        await using var fixture = new MigrationFixture(sourceApi: true, targetApi: true);
+        var first = await fixture.StartThreadAsync();
+        var createdAt = (await fixture.CallAsync("thread/read", first)).GetProperty("thread").GetProperty("createdAt").GetInt64();
+        var second = await fixture.ReplaceAsync(first);
+        await fixture.RestartAsync();
+
+        var journal = Path.Combine(fixture.Workspace.LogicalReplacementsDirectory, $"{first:D}.json");
+        var legacy = JsonNode.Parse(File.ReadAllText(journal))!.AsObject();
+        Assert.True(legacy.Remove("OriginalCreatedAt"));
+        File.WriteAllText(journal, legacy.ToJsonString());
+
+        Assert.Equal(second, fixture.Router.FindThreadOwner(first));
+        var third = await fixture.Router.ReplaceIdleThreadConnectionAsync(first, fixture.Source,
+            fixture.Router.ReadAdmission().Revision, fixture.Token);
+        Assert.Equal(3, third.Generation);
+        Assert.True(fixture.IsArchived(first));
+        var row = (await fixture.CallAsync("thread/read", first)).GetProperty("thread");
+        Assert.Equal(createdAt, row.GetProperty("createdAt").GetInt64());
+        Assert.Equal(createdAt, fixture.Bindings.ReadLogicalThread(first)?.OriginalCreatedAt);
     }
 
     [Fact]
@@ -1392,7 +1423,8 @@ public sealed class CodexAppServerMultiplexerMigrationTests
             else
                 File.WriteAllText(path, NativeRolloutLine("session_meta", new { id, forked_from_id = source }) +
                     string.Concat(sourceLines.Skip(1).Select(line => line + "\n")));
-            threads[id] = new(id, path, original.Cwd, provider, ForkedFrom: source, ThreadSource: ReadString(parameters, "threadSource"));
+            threads[id] = new(id, path, original.Cwd, provider, ForkedFrom: source,
+                ThreadSource: ReadString(parameters, "threadSource"), CreatedAt: original.CreatedAt + 60);
             writers[id] = ProcessId;
             return ResumeThread(id);
         }
@@ -1454,7 +1486,7 @@ public sealed class CodexAppServerMultiplexerMigrationTests
                 status = new { type = neutral ? "notLoaded" : "idle" },
                 path = rolloutPath(stored.Path),
                 cwd = stored.Cwd,
-                createdAt = 1796169728L + creationTimeOffset(),
+                createdAt = stored.CreatedAt + creationTimeOffset(),
                 modelProvider = coldFault() == ColdHistoryFault.WrongProvider ? "other" : stored.ModelProvider,
                 name = "migration-fixture",
                 title = changeHistory() ? "incorrect-title" : "migration-fixture",
@@ -1476,7 +1508,8 @@ public sealed class CodexAppServerMultiplexerMigrationTests
     }
 
     private sealed record NativeThread(Guid Id, string Path, string Cwd, string ModelProvider, Guid? ForkedFrom = null,
-        bool Archived = false, Guid? Parent = null, string? ThreadSource = null, bool HasStoredResourceLink = false);
+        bool Archived = false, Guid? Parent = null, string? ThreadSource = null, bool HasStoredResourceLink = false,
+        long CreatedAt = 1796169728L);
 
     private sealed class MigrationDesktop(WebSocket socket, Task host, CancellationToken token) : IAsyncDisposable
     {

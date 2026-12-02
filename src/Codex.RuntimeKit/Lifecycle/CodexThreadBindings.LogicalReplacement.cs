@@ -12,7 +12,7 @@ internal sealed record CodexLogicalReplacementIntent(Guid TransactionId, Guid So
     bool ArchiveRequested = false, bool Committed = false, bool ForkDispatched = false);
 
 internal sealed record CodexLogicalThreadState(int Version, Guid LogicalThreadId, Guid CurrentNativeId,
-    CodexLogicalReplacementIntent? Pending, CodexManagedThreadMigration[] History);
+    CodexLogicalReplacementIntent? Pending, CodexManagedThreadMigration[] History, long? OriginalCreatedAt = null);
 
 public sealed partial class CodexThreadBindings
 {
@@ -34,7 +34,7 @@ public sealed partial class CodexThreadBindings
     }
 
     internal CodexLogicalReplacementIntent BeginLogicalReplacement(CodexThreadBinding source,
-        Guid targetProfileId, string targetProvider, CodexThreadWriterIdentity targetWriter, IDisposable writer)
+        Guid targetProfileId, string targetProvider, CodexThreadWriterIdentity targetWriter, long originalCreatedAt, IDisposable writer)
     {
         var logical = LogicalIdOf(source.ThreadId);
         VerifyWriterLease(logical, writer);
@@ -44,7 +44,7 @@ public sealed partial class CodexThreadBindings
             throw new InvalidOperationException("The logical chat is not eligible for another replacement.");
         var intent = new CodexLogicalReplacementIntent(Guid.NewGuid(), source.ThreadId, targetProfileId, targetProvider, targetWriter);
         Directory.CreateDirectory(_workspace.LogicalReplacementsDirectory);
-        SaveLogicalState(state with { Pending = intent });
+        SaveLogicalState(state with { Pending = intent, OriginalCreatedAt = state.OriginalCreatedAt ?? originalCreatedAt });
         return intent;
     }
 
@@ -170,7 +170,8 @@ public sealed partial class CodexThreadBindings
     {
         const string invalid = "The logical replacement journal could not be verified.";
         if (state.Version != LogicalReplacementVersion || state.LogicalThreadId != logical ||
-            state.History is not { Length: <= MaxLogicalReplacements }) throw new InvalidDataException(invalid);
+            state.History is not { Length: <= MaxLogicalReplacements } || state.OriginalCreatedAt is < 0)
+            throw new InvalidDataException(invalid);
         var current = logical;
         var nativeIds = new HashSet<Guid> { logical };
         var transactions = new HashSet<Guid>();

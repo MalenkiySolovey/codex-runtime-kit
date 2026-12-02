@@ -78,6 +78,8 @@ public sealed partial class CodexAppServerMultiplexer
     private void ProjectThreadIdentity(JsonObject thread, Guid native, Guid logical)
     {
         ReplaceId(thread, "id", native, logical);
+        if (thread.ContainsKey("createdAt") && _bindings.ReadLogicalThread(logical)?.OriginalCreatedAt is { } createdAt)
+            thread["createdAt"] = createdAt;
         if (thread["forkedFromId"] is JsonValue parent && parent.TryGetValue<string>(out var value) &&
             Guid.TryParse(value, out var previous) && previous != Guid.Empty && _bindings.LogicalIdOf(previous) == logical)
             thread["forkedFromId"] = null;
@@ -87,6 +89,29 @@ public sealed partial class CodexAppServerMultiplexer
     {
         if (node[name] is JsonValue value && value.TryGetValue<string>(out var text) && Guid.TryParse(text, out var id) && id == native)
             node[name] = logical.ToString("D");
+    }
+
+    private async Task<long> ReadLogicalCreationTimeAsync(ICodexAppServerRequests reader, Guid source, JsonElement sourceThread,
+        CancellationToken token)
+    {
+        var state = _bindings.ReadLogicalThread(source);
+        if (state?.OriginalCreatedAt is { } recorded) return recorded;
+
+        if (state is { LogicalThreadId: var logical } && logical != source)
+        {
+            // Older journals do not store the value. Read the original archived row through native App Server.
+            var archived = await reader.RequestAsync("thread/list", new
+            {
+                archived = true, includedThreadIds = new[] { logical }, modelProviders = Array.Empty<string>(), limit = 2,
+            }, cancellationToken: token).ConfigureAwait(false);
+            var rows = Property(archived, "data");
+            sourceThread = rows.ValueKind == JsonValueKind.Array && rows.GetArrayLength() == 1 &&
+                ReadGuid(rows[0], "id") == logical ? rows[0] : default;
+        }
+
+        if (Property(sourceThread, "createdAt") is { ValueKind: JsonValueKind.Number } timestamp &&
+            timestamp.TryGetInt64(out var createdAt) && createdAt >= 0) return createdAt;
+        throw new CodexMultiplexerException("The original chat creation time could not be verified.");
     }
 
     private async Task<CodexThreadBinding> CompleteLogicalThreadReplacementAsync(MigrationBoundary boundary, CancellationToken token)
@@ -120,8 +145,9 @@ public sealed partial class CodexAppServerMultiplexer
             fork["runtimeWorkspaceRoots"] = JsonNode.Parse(roots.GetRawText());
         if ((await ReadUnboundLogicalForksAsync(control, source, target.ProviderId, token).ConfigureAwait(false)).Count != 0)
             throw new CodexMultiplexerException("An unbound native continuation already exists. The original chat was kept.");
+        var originalCreatedAt = await ReadLogicalCreationTimeAsync(sourceReader, source, boundary.SourceThread, token).ConfigureAwait(false);
         var intent = _bindings.BeginLogicalReplacement(boundary.SourceBinding, boundary.TargetEntry.Id,
-            target.ProviderId, target.WriterIdentity, boundary.WriterLease);
+            target.ProviderId, target.WriterIdentity, originalCreatedAt, boundary.WriterLease);
         var phase = "native continuation";
         CodexThreadBinding published;
         try
