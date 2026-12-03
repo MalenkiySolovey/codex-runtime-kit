@@ -493,7 +493,9 @@
       footer?.remove();
       menuRow?.remove();
     }
-    publishUsageScope(!awaitingDefault && footer?.isConnected ? state.usageScope : null);
+    const usageViewMatches = (view?.key ?? null) === (state.viewKey ?? null) &&
+      (view?.threadId ?? null) === (state.threadId ?? null);
+    publishUsageScope(!awaitingDefault && footer?.isConnected && usageViewMatches ? state.usageScope : null);
 
     if (view) {
       if (!composer) {

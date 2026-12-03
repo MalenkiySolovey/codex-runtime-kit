@@ -49,7 +49,11 @@ function setup(native) {
     querySelectorAll: selector => ["[data-app-shell-header-toolbar]", "button[aria-label][data-state]"].includes(selector) ? [anchor]
       : selector === "main [data-codex-composer]" ? [composer] : [] };
   const renders = [];
-  const renderers = { createRoot: () => ({ render(view) { renders.push(view.children[0].properties.payload.compact); }, unmount() {} }) };
+  let latestNative;
+  const renderers = { createRoot: () => ({ render(view) {
+    latestNative = view.children[0];
+    renders.push(latestNative.properties.payload.compact);
+  }, unmount() { latestNative = undefined; } }) };
   const requireRuntime = key => key === 'usage' ? { AmbientUsageRailMenu() {} } : renderers;
   requireRuntime.e = async () => {};
   let resolveRuntime;
@@ -57,7 +61,7 @@ function setup(native) {
   const react = { createElement: (type, properties, ...children) => ({ type, properties, children }),
     createContext: () => ({}), useContext() {} };
   const nativeFixture = { React: react, Menu: { Title() {}, Separator() {}, Section() {} }, Tooltip: { Provider() {} }, Scopes: [scope],
-    Indicator() {}, Row() {}, Popup() {}, Trigger() {} };
+    Indicator() {}, Row(row, key) { return react.createElement("span", { key }, row.label, row.value.text); }, Popup() {}, Trigger() {} };
 
   let source = readFileSync(join(sourcePath, native ? 'CodexDesktopNativeUsage.js' : 'CodexDesktopBalanceRendererExtension.js'), 'utf8');
   if (native) source = source.replace('/* CODEX_NATIVE_USAGE_FACTORY */ null', '(_, usage) => Object.assign(usage, nativeFixture)')
@@ -68,11 +72,19 @@ function setup(native) {
     setTimeout() {}, clearTimeout() {}, queueMicrotask });
 
   const change = value => { if (value) html.setAttribute(attribute, value); else html.attributes.delete(attribute); window.dispatchEvent(new Event(event)); };
-  const update = (managedScope, compact) => extension.update({ managedScope, presentation: { compact, title: 'API budget',
-    lines: [compact], primary: { fill: null, tooltip: compact }, secondary: { fill: null, tooltip: compact }, rows: [] } });
+  const update = (managedScope, compact, analytics) => extension.update({ managedScope, presentation: { compact, title: 'API budget',
+    lines: [compact], primary: { fill: null, tooltip: compact }, secondary: { fill: null, tooltip: compact }, rows: [], analytics } });
   const latest = () => native ? renders.at(-1) : footer.children[1]?.children[0]?.textContent;
   return { change, update, latest, roots: () => footer.children.length - 1, cleanup: extension.cleanup,
-    release: () => resolveRuntime?.(), renders };
+    release: () => resolveRuntime?.(), renders,
+    menu(expanded, period) {
+      const states = [true, expanded, period];
+      react.useState = () => [states.shift(), () => {}];
+      react.useLayoutEffect = () => {};
+      const tree = latestNative.type(latestNative.properties);
+      if (expanded) return findElement(tree, node => node.properties?.report?.periods);
+      return findElement(tree, node => node.type === 'button');
+    } };
 }
 
 for (const native of [true, false]) {
@@ -117,3 +129,52 @@ test('completion of the asynchronously loaded native components does not mount t
   assert.equal(view.latest(), 'current B');
   view.cleanup();
 });
+
+
+test('native API details show a labelled period and preserve the meter for missing or malformed history', async () => {
+  const view = setup(true);
+  const title = 'API usage';
+  const analytics = { title, scope: 'Chat connection · API A', status: 'Partial', openLabel: 'Usage details',
+    closeLabel: 'Hide details', periodLabel: 'Period',
+    summary: [{ title: 'API key', rows: [{ label: 'Key remaining', value: '38 quota-units' }] }],
+    periods: [{ label: '24 hours', sections: [{ title: 'Provider account history', note: 'Unavailable', rows: [] }] },
+      { label: '7 days', sections: [{ title: 'Locally observed Codex tokens', rows: [{ label: 'Input tokens', value: '13' }],
+        activity: [{ label: 'Dec 3', value: '13', percent: 100 }] }] }] };
+  view.change(a);
+  view.update(a, 'A meter', analytics);
+  view.release();
+  await flush();
+
+  const button = view.menu(false, 0);
+  assert.equal(button.properties.type, 'button');
+  assert.equal(button.properties['aria-expanded'], false);
+  assert.equal(button.children[0], 'Usage details');
+
+  const expanded = view.menu(true, 1);
+  const rendered = expanded.type(expanded.properties);
+  const select = findElement(rendered, node => node.type === 'select');
+  assert.equal(select.properties.value, '1');
+  assert.equal(findElement(rendered, node => node.type === 'progress').properties.value, 100);
+  assert.ok(JSON.stringify(rendered).includes('13'));
+  assert.ok(JSON.stringify(rendered).includes('38 quota-units'));
+  assert.ok(JSON.stringify(rendered).includes('Chat connection'));
+
+  view.change(b);
+  view.update(a, 'delayed A', analytics);
+  assert.equal(view.roots(), 0);
+  view.update(b, 'B meter', { ...analytics, periods: [] });
+  assert.equal(view.latest(), 'B meter');
+  assert.equal(view.menu(false, 0), undefined);
+  view.change(null);
+  assert.equal(view.roots(), 0);
+  view.cleanup();
+});
+
+function findElement(tree, predicate) {
+  if (!tree || typeof tree !== 'object') return undefined;
+  if (predicate(tree)) return tree;
+  for (const child of Array.isArray(tree) ? tree : tree.children || []) {
+    const found = findElement(child, predicate);
+    if (found) return found;
+  }
+}

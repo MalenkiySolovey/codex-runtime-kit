@@ -1,10 +1,73 @@
 using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Desktop.Usage;
+using Codex.RuntimeKit.Lifecycle;
 
 namespace Codex.RuntimeKit.AppServer;
 
 public sealed partial class CodexAppServerMultiplexer
 {
+    /// <summary>Reads the API attached to the visible managed view. An official or unverified chat has no API presentation.</summary>
+    public CodexDesktopApiUsageBinding? ReadDesktopApiUsageBinding()
+    {
+        if (ReadDesktopApiUsageTarget() is not { } target ||
+            target.Entry.RevisionStatus is not { State: CodexProfileRevisionState.Current or CodexProfileRevisionState.Pending } status ||
+            status.Applied.CatalogPath is null || target.Entry.Profile.BindAuthorizationAsync is not null)
+        {
+            return null;
+        }
+
+        var revision = status.Applied;
+        var worker = Volatile.Read(ref target.Entry.Worker);
+        if (worker is not null &&
+            (!worker.IsConnected || worker.AuthorizationRejected || worker.Revision.RevisionId != revision.RevisionId))
+        {
+            return null;
+        }
+        if (target.Thread is { } bound &&
+            (bound.CredentialReference != revision.CredentialReference || bound.CredentialRevision != revision.CredentialRevision))
+        {
+            return null;
+        }
+
+        if (ReadDesktopApiUsageTarget() != target || target.Entry.RevisionStatus != status ||
+            Volatile.Read(ref target.Entry.Worker) != worker) return null;
+        var scope = new CodexDesktopUsageScope(target.ConnectionId, target.AdmissionRevision, target.Entry.Id, revision.RevisionId)
+        {
+            LogicalThreadId = target.Thread?.LogicalThreadId ?? target.Thread?.ThreadId,
+            ThreadGeneration = target.Thread?.Generation,
+            DesktopViewRevision = target.View.Revision,
+            IsPinnedDraft = target.View.DraftProfile.HasValue,
+        };
+        return new(scope, revision.CredentialReference, revision.CredentialRevision);
+    }
+
+    /// <summary>Prepares the visible API's checked configuration without launching a worker.</summary>
+    public Task RefreshDesktopApiUsageAsync(CancellationToken cancellationToken = default)
+    {
+        var target = ReadDesktopApiUsageTarget();
+        return target is null ? Task.CompletedTask :
+            RefreshApiUsageAsync(target.Entry, () => ReadDesktopApiUsageTarget() == target, cancellationToken);
+    }
+
+    private DesktopApiUsageTarget? ReadDesktopApiUsageTarget()
+    {
+        var view = GetDesktopView();
+        var thread = view.Thread is { } threadId ? FindThreadOwner(threadId) : null;
+        if (view.Thread.HasValue && thread is null) return null;
+        lock (_selection)
+        {
+            var profileId = thread?.ProfileId ?? view.DraftProfile ?? view.DefaultProfile;
+            if (Volatile.Read(ref _disposed) != 0 || view != GetDesktopView() ||
+                Volatile.Read(ref _desktop) is not { Initialized: true } desktop ||
+                !_enabledProfiles.Contains(profileId) || !_profiles.TryGetValue(profileId, out var entry) ||
+                entry.Files?.CatalogPath is null) return null;
+            return new(view, desktop.Id, _membershipRevision, entry, thread);
+        }
+    }
+
+    private sealed record DesktopApiUsageTarget(DesktopView View, Guid ConnectionId, long AdmissionRevision,
+        ProfileEntry Entry, CodexThreadBinding? Thread);
+
     /// <summary>Reads the usage binding for the admitted API default of the current Desktop, without opening a worker.</summary>
     public CodexDesktopApiUsageBinding? ReadDefaultApiUsageBinding()
     {
@@ -47,14 +110,21 @@ public sealed partial class CodexAppServerMultiplexer
     {
         ProfileEntry? entry;
         lock (_selection) entry = FindDefaultApiUsageTarget(connectionId, admissionRevision, profileId);
-        if (entry is null || Volatile.Read(ref entry.Worker) is not null) return;
+        if (entry is null) return;
+        await RefreshApiUsageAsync(entry, () =>
+        {
+            lock (_selection) return FindDefaultApiUsageTarget(connectionId, admissionRevision, profileId) == entry;
+        }, cancellationToken).ConfigureAwait(false);
+    }
 
+    private async Task RefreshApiUsageAsync(ProfileEntry entry, Func<bool> isCurrent, CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref entry.Worker) is not null) return;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
         if (!await entry.Gate.WaitAsync(0, lifetime.Token).ConfigureAwait(false)) return;
         try
         {
-            lock (_selection)
-                if (FindDefaultApiUsageTarget(connectionId, admissionRevision, profileId) != entry) return;
+            if (!isCurrent()) return;
             if (entry.Worker is not null || entry.WarmProcess is not null) return;
 
             if (entry.RevisionStatus is null)

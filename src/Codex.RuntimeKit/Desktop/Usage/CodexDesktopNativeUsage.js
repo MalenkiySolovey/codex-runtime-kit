@@ -14,10 +14,20 @@
     value.length <= maximum && !/[\u0000-\u001f\u007f]/.test(value);
   const safeSegment = (segment) => displayText(segment?.tooltip, 192) &&
     (segment.fill === null || Number.isFinite(segment.fill) && segment.fill >= 0 && segment.fill <= 100);
+  const safeRows = (rows, maximum) => Array.isArray(rows) && rows.length <= maximum && rows.every((row) =>
+    displayText(row?.label, 192) && (row.value === "" || displayText(row.value, 192)));
+  const safeSections = (sections) => Array.isArray(sections) && sections.length <= 6 && sections.every((section) =>
+    displayText(section?.title, 120) && (section.note == null || displayText(section.note, 240)) &&
+    safeRows(section.rows, 24) && (section.activity == null || Array.isArray(section.activity) &&
+      section.activity.length <= 31 && section.activity.every(point => displayText(point?.label, 48) &&
+        displayText(point.value, 64) && Number.isFinite(point.percent) && point.percent >= 0 && point.percent <= 100)));
+  const safeAnalytics = (report) => displayText(report?.title, 96) && displayText(report.scope, 192) &&
+    displayText(report.status, 192) && displayText(report.openLabel, 96) && displayText(report.closeLabel, 96) &&
+    displayText(report.periodLabel, 96) && safeSections(report.summary) && Array.isArray(report.periods) &&
+    report.periods.length > 0 && report.periods.length <= 4 && report.periods.every(period =>
+      displayText(period?.label, 64) && safeSections(period.sections));
   const safePayload = (value) => displayText(value?.compact, 192) && displayText(value.title, 96) &&
-    safeSegment(value.primary) && safeSegment(value.secondary) &&
-    Array.isArray(value.rows) && value.rows.length <= 16 && value.rows.every((row) =>
-      displayText(row?.label, 192) && (row.value === "" || displayText(row.value, 192)));
+    safeSegment(value.primary) && safeSegment(value.secondary) && safeRows(value.rows, 16);
 
   const removeSurface = () => {
     const previous = surface;
@@ -129,10 +139,39 @@
     return React.createElement(app.context, { value: app.value }, child);
   };
 
+  const AnalyticsDetails = ({ report, period, setPeriod }) => {
+    const { React, Menu, Row } = components;
+    const { createElement: h } = React;
+    const sections = [...report.summary, ...report.periods[period].sections];
+    return h("div", { "data-ccc-api-activity": "", style: { maxHeight: "55vh", overflowY: "auto" } },
+      h(Menu.Section, {}, [
+        Row({ label: report.scope, value: { text: "" } }, "scope"),
+        Row({ label: report.status, value: { text: "" } }, "status"),
+        h("label", { key: "period", className: "flex items-center justify-between gap-2 px-row-x py-1 text-sm" },
+          report.periodLabel,
+          h("select", { value: String(period), className: "rounded-md bg-token-bg-secondary px-2 py-1 focus-visible:outline",
+            onChange: event => setPeriod(Number(event.currentTarget.value)) },
+          ...report.periods.map((option, index) => h("option", { value: String(index), key: option.label }, option.label)))),
+      ]),
+      ...sections.map((section, index) => h(Menu.Section, { key: index }, [
+        h(Menu.Title, { key: "title", wrap: true }, section.title),
+        ...(section.note ? [h("div", { key: "note", className: "px-row-x pb-1 text-xs text-token-text-secondary" }, section.note)] : []),
+        ...section.rows.map(({ label, value }, row) => Row({ label, value: { text: value } }, row)),
+        ...(section.activity?.length ? [h("ul", { key: "activity", className: "list-none space-y-0.5 px-row-x pb-2 text-xs" },
+          ...section.activity.map(point => h("li", { key: point.label, className: "grid items-center gap-2", style: { gridTemplateColumns: "4.5rem 1fr auto" } },
+            h("span", null, point.label),
+            h("progress", { "aria-hidden": true, max: 100, value: point.percent, className: "h-1 w-full accent-current" }),
+            h("span", { className: "tabular-nums" }, point.value))))] : []),
+      ])));
+  };
+
   const ProviderUsage = ({ payload, container, profile }) => {
     const { React, Indicator, Glyph, Popup, PopupOptions, Menu, Row, Trigger, Tooltip, UsageLabels } = components;
     const { createElement: h } = React;
     const [open, setOpen] = React.useState(false);
+    const [expanded, setExpanded] = React.useState(false);
+    const [selectedPeriod, setPeriod] = React.useState(1);
+    const report = safeAnalytics(payload.analytics) ? payload.analytics : null;
     React.useLayoutEffect(() => {
       const buttons = [...container.querySelectorAll("button[aria-label]")]
         .filter((button) => button.getAttribute("aria-label") === payload.compact && isVisible(button));
@@ -155,12 +194,19 @@
     return h(UsageLabels.Provider, { value: payload }, h(Tooltip.Provider, { delayDuration: 350, skipDelayDuration: 0 }, h(Popup, {
       ...PopupOptions,
       open,
-      onOpenChange: setOpen,
+      onOpenChange: value => { setOpen(value); if (!value) setExpanded(false); },
       triggerButton: trigger,
     },
-    h(Menu.Title, { wrap: true }, payload.title),
+    h(Menu.Title, { wrap: true }, expanded && report ? report.title : payload.title),
     h(Menu.Separator),
-    h(Menu.Section, {}, rows))));
+    expanded && report
+      ? h(AnalyticsDetails, { report, period: Math.min(selectedPeriod, report.periods.length - 1), setPeriod })
+      : h(Menu.Section, {}, rows),
+    report ? h(Menu.Section, {}, h("button", {
+      type: "button", "aria-expanded": expanded,
+      className: "w-full rounded-md px-row-x py-1 text-start text-sm hover:bg-token-bg-tertiary focus-visible:outline",
+      onClick: event => { event.stopPropagation(); setExpanded(!expanded); },
+    }, expanded ? report.closeLabel : report.openLabel)) : null)));
   };
 
   const render = () => {

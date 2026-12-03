@@ -4,10 +4,12 @@
 
 - Target framework: `net10.0`
 - Package ID: `Codex.RuntimeKit`
-- Package version: `0.1.0-preview.22`
+- Package version: `0.1.0-preview.23`
 - Dependencies: Esprima 3.0.6 and Tomlyn 2.10.1
 
 The library owns runtime discovery, the app-server transport, and Desktop app control. The host keeps account selection, credential storage, routing policy, application settings, UI, and application process registries.
+
+The managed usage popover can show an API activity report supplied by the host. A verified chat is scoped to its bound API connection and a view without a chat is scoped to its selected default or draft. Official account UI remains native. The multiplexer also exposes `ApiTokenUsageObserved` for the host's opt-in collection. Each sample has an immutable execution scope and separately exposes the cumulative total and latest increment. These counts do not represent provider invoices.
 
 ## Codex Desktop discovery and compatibility
 

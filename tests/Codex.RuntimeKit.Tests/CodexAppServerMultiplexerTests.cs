@@ -71,6 +71,42 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Fact]
+    public async Task DesktopUsageFollowsTheVerifiedChatAndLeavesTheOfficialViewNative()
+    {
+        await using var fixture = new Fixture(apiUsage: true);
+        var mux = fixture.Router;
+        await using var desktop = await fixture.OpenDesktopAsync();
+        await mux.WaitForDesktopAsync(fixture.Token);
+        var officialThread = await desktop.StartThreadAsync();
+
+        mux.SetDefaultProfile(fixture.A);
+        await mux.RefreshDesktopApiUsageAsync(fixture.Token);
+        var aDefault = Assert.IsType<CodexDesktopApiUsageBinding>(mux.ReadDesktopApiUsageBinding());
+        Assert.Null(aDefault.Scope.LogicalThreadId);
+        Assert.Equal(fixture.A, aDefault.Scope.ProfileId);
+        var aThread = await desktop.StartThreadAsync();
+        mux.SetDesktopThread(aThread);
+        mux.SetDefaultProfile(fixture.B);
+        await mux.RefreshDesktopApiUsageAsync(fixture.Token);
+        var aChat = Assert.IsType<CodexDesktopApiUsageBinding>(mux.ReadDesktopApiUsageBinding());
+        Assert.Equal(fixture.A, aChat.Scope.ProfileId);
+        Assert.Equal(aThread, aChat.Scope.LogicalThreadId);
+        Assert.NotEqual(aDefault.Scope.Marker, aChat.Scope.Marker);
+        Assert.False(fixture.Processes.ContainsKey(fixture.B));
+
+        mux.SetDesktopThread(officialThread);
+        await mux.RefreshDesktopApiUsageAsync(fixture.Token);
+        Assert.Null(mux.ReadDesktopApiUsageBinding());
+        mux.SetDesktopThread(null);
+        await mux.RefreshDesktopApiUsageAsync(fixture.Token);
+        var b = Assert.IsType<CodexDesktopApiUsageBinding>(mux.ReadDesktopApiUsageBinding());
+        Assert.Equal(fixture.B, b.Scope.ProfileId);
+        Assert.Null(b.Scope.LogicalThreadId);
+        Assert.NotEqual(aChat.Scope.Marker, b.Scope.Marker);
+        Assert.False(fixture.Processes.ContainsKey(fixture.B));
+    }
+
+    [Fact]
     public async Task ColdApiUsageDoesNotPublishTheOldRevisionAfterAnInvalidChange()
     {
         await using var fixture = new Fixture(apiUsage: true);

@@ -68,6 +68,43 @@ public sealed class CodexAppServerMultiplexerMigrationTests
     }
 
     [Fact]
+    public async Task ApiUsageRetainsNativeExecutionAttributionAcrossLogicalReplacement()
+    {
+        await using var fixture = new MigrationFixture(sourceApi: true, targetApi: true);
+        var logical = await fixture.StartThreadAsync();
+        fixture.SeedPortableCheckpoint(logical);
+        var observed = new System.Collections.Concurrent.ConcurrentQueue<Codex.RuntimeKit.AppServer.Usage.CodexApiTokenObservation>();
+        fixture.Router.ApiTokenUsageObserved += observed.Enqueue;
+
+        fixture.Current(fixture.Source).NextUsage = 13;
+        await fixture.CallAsync("turn/start", logical);
+        await fixture.WaitUntilAsync(() => observed.Count == 1);
+        await fixture.WaitUntilAsync(() => fixture.Router.GetWorkers().All(worker => worker.ActiveExecutions == 0));
+        Assert.DoesNotContain("turn/start", fixture.Methods(fixture.Target));
+
+        var replacement = await fixture.ReplaceAsync(logical);
+        Assert.Single(observed);
+        Assert.DoesNotContain("turn/start", fixture.Methods(fixture.Target));
+
+        fixture.Current(fixture.Target).NextUsage = 37;
+        await fixture.CallAsync("turn/start", logical);
+        await fixture.WaitUntilAsync(() => observed.Count == 2);
+        var samples = observed.ToArray();
+        Assert.Equal(fixture.Source, samples[0].ProfileId);
+        Assert.Equal(fixture.Target, samples[1].ProfileId);
+        Assert.All(samples, sample => Assert.Equal(logical, sample.LogicalThreadId));
+        Assert.Equal(logical, samples[0].NativeThreadId);
+        Assert.Equal(replacement.ThreadId, samples[1].NativeThreadId);
+        Assert.NotEqual(samples[0].CredentialReference, samples[1].CredentialReference);
+        Assert.NotEqual(samples[0].ProfileRevision, samples[1].ProfileRevision);
+        Assert.NotEqual(samples[0].ExecutionId, samples[1].ExecutionId);
+        Assert.Equal(13, samples[0].Last.Input);
+        Assert.Equal(37, samples[1].Last.Input);
+        Assert.Single(fixture.Methods(fixture.Source), method => method == "turn/start");
+        Assert.Single(fixture.Methods(fixture.Target), method => method == "turn/start");
+    }
+
+    [Fact]
     public async Task ArchivedCheckpointAndEveryAliasSurviveRestartAndASecondMigration()
     {
         await using var fixture = new MigrationFixture(sourceApi: true, targetApi: true);
@@ -1278,6 +1315,7 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         public bool HasExited => Volatile.Read(ref _disposed) != 0;
         public ConcurrentQueue<string> Methods { get; } = new();
         public ConcurrentQueue<JsonElement> Selections { get; } = new();
+        public long? NextUsage { get; set; }
         public bool BlockResume { get; set; }
         public bool EmitStagedSettings { get; set; }
         public bool InconsistentResumeSettings { get; set; }
@@ -1394,6 +1432,28 @@ public sealed class CodexAppServerMultiplexerMigrationTests
                     };
                     if (method == "thread/fork" && loseForkReply()) return;
                     await SendFrameAsync(socket, new { id, result }, _stop.Token);
+                    if (method == "turn/start" && NextUsage is { } usage)
+                    {
+                        NextUsage = null;
+                        var counts = new
+                        {
+                            inputTokens = usage,
+                            outputTokens = 2,
+                            cachedInputTokens = 1,
+                            reasoningOutputTokens = 1,
+                            totalTokens = usage + 2,
+                        };
+                        await SendFrameAsync(socket, new
+                        {
+                            method = "thread/tokenUsage/updated",
+                            @params = new { threadId = thread, turnId = "next-turn", tokenUsage = new { total = counts, last = counts } },
+                        }, _stop.Token);
+                        await SendFrameAsync(socket, new
+                        {
+                            method = "turn/completed",
+                            @params = new { threadId = thread, turn = new { id = "next-turn", status = "completed" } },
+                        }, _stop.Token);
+                    }
                 }
             }
             catch (Exception exception) when (exception is IOException or OperationCanceledException or WebSocketException) { }

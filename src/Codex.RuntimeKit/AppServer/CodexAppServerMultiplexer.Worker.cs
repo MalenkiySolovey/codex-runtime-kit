@@ -1,6 +1,7 @@
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Codex.RuntimeKit.AppServer.Usage;
 using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Desktop.Lifecycle;
 using Codex.RuntimeKit.Lifecycle;
@@ -415,6 +416,7 @@ public sealed partial class CodexAppServerMultiplexer
                 return;
             }
             if (thread is not { } threadId || !IsThreadNotification(method)) return;
+            CodexApiTokenObservation? usage = null;
             lock (_state)
             {
                 if (!_connected) return;
@@ -457,11 +459,18 @@ public sealed partial class CodexAppServerMultiplexer
                     }
                     if (method is "thread/status/changed" or "thread/goal/cleared" or "thread/goal/updated" or "thread/queue/changed")
                         active.Stamp++;
+                    if (method == "thread/tokenUsage/updated" && turnId is not null && !active.Terminal &&
+                        !_authorizationRejected && _host.WantsApiTokenObservations)
+                    {
+                        usage = CodexApiTokenObservation.Read(active.Writer.Binding, active.ExecutionId, turnId,
+                            parameters, DateTimeOffset.UtcNow);
+                    }
                     UpdateExecution(active);
                 }
                 else if (turnId is not null && (turnId != state.LastTurn || method is "turn/started" or "turn/completed")) return;
                 _host.PublishThread(this, frame);
             }
+            if (usage is not null) _host.PublishApiTokenObservation(usage);
         }
 
         private bool TryOfferApproval(string method, JsonElement frame, JsonElement parameters, Guid? thread, JsonElement id, string key)
