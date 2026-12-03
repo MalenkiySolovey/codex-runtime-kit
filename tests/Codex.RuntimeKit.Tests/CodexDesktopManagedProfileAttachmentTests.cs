@@ -19,13 +19,13 @@ public sealed class CodexDesktopManagedProfileAttachmentTests
     }
 
     [Fact]
-    public void EmbeddedSelectorMatchesTheReviewedHash()
+    public void EmbeddedSelectorTemplateMatchesTheReviewedHash()
     {
         using var stream = typeof(CodexDesktopManagedProfileAttachment).Assembly
             .GetManifestResourceStream(CodexDesktopManagedProfileAttachment.ResourceName);
         Assert.NotNull(stream);
         using var reader = new StreamReader(stream);
-        var script = reader.ReadToEnd().ReplaceLineEndings("\n");
-        Assert.Equal(CodexDesktopManagedProfileAttachment.ScriptHash, CodexDesktopExtensionHost.ComputeSha256(script));
+        var template = reader.ReadToEnd().ReplaceLineEndings("\n");
+        Assert.Equal(CodexDesktopManagedProfileAttachment.TemplateSha256, CodexDesktopExtensionHost.ComputeSha256(template));
     }
 }

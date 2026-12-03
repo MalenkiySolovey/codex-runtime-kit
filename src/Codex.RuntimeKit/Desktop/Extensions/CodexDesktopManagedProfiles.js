@@ -5,6 +5,7 @@
   const usageScopeChanged = 'ccc-managed-api-usage-scope';
   const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const draftStartField = 'codex_runtime_kit.draft_start';
+  const runtimeEntry = /* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null;
   const draftPrefix = 'client-new-thread:';
   const nativeDraftId = value => typeof value === 'string' && value.startsWith(draftPrefix) &&
     guid.test(value.slice(draftPrefix.length)) ? value.slice(draftPrefix.length).toLowerCase() : null;
@@ -53,10 +54,10 @@
   }
 
   function attachDraftManager() {
-    if (loadingDraftManager || draftManager && draftManager.forHost === managedForHost) return;
+    if (!runtimeEntry || loadingDraftManager || draftManager && draftManager.forHost === managedForHost) return;
     // Only the verified archive reaches this extension. The normal Work submit crosses to the
     // native manager before thread/start and retains its native clientThreadId in these options.
-    loadingDraftManager = import('/assets/348410.f0081c7d18.js').then(({ __webpack_require__: require }) => {
+    loadingDraftManager = import(runtimeEntry).then(({ __webpack_require__: require }) => {
       if (disposed || !state) return;
       const scope = require('bB0J').lv()?.scope;
       const manager = scope?.get(require('Dgwo').p);

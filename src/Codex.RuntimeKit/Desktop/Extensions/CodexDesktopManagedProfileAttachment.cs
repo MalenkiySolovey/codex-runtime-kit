@@ -17,7 +17,8 @@ public sealed record CodexManagedConnectionLabel(Guid ProfileId, string Label, b
 public sealed class CodexDesktopManagedProfileAttachment
 {
     private const string ExtensionId = "ccc.managed-profiles";
-    internal const string ScriptHash = "45ED6CA0B0003AB0999E578D400F6EA6209ECA8EFF71F9DF69A59AECA0CC80B4";
+    private const string RuntimeEntrySlot = "/* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null";
+    internal const string TemplateSha256 = "708C1AEE9C9BCAC1EFCFD13C44FFC02860289172BA093A4C058BFBF292BB48DC";
     internal const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopManagedProfiles.js";
     private const string ActionUnavailable = "The selected profile action is unavailable.";
     private const int PageSize = 32;
@@ -43,9 +44,14 @@ public sealed class CodexDesktopManagedProfileAttachment
         if (resource is null)
             return new(CodexDesktopExtensionResultState.Failed, "desktop.managed-profiles.resource-missing");
         using var reader = new StreamReader(resource);
-        var source = (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).ReplaceLineEndings("\n");
+        var template = (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).ReplaceLineEndings("\n");
+        if (CodexDesktopExtensionHost.ComputeSha256(template) != TemplateSha256 ||
+            !template.Contains(RuntimeEntrySlot, StringComparison.Ordinal))
+            return new(CodexDesktopExtensionResultState.Rejected, "desktop.managed-profiles.resource-unverified");
+        var source = template.Replace(RuntimeEntrySlot, JsonSerializer.Serialize(recipe.ManagedProfilesRuntimeEntry), StringComparison.Ordinal);
         var package = new CodexDesktopExtensionPackage(
-            ExtensionId, new(1, 3), installation.Version, installation.Version, ScriptHash, source)
+            ExtensionId, new(1, 4), installation.Version, installation.Version,
+            CodexDesktopExtensionHost.ComputeSha256(source), source)
         {
             RestorePayloadOnReload = false,
             RequiresProfileFolderToolbar = true,
@@ -91,7 +97,7 @@ public sealed class CodexDesktopManagedProfileAttachment
         Func<IReadOnlyList<CodexManagedConnectionLabel>> readLabels, Action<Guid, long> selectDefault,
         Action<string> openFolder, CancellationToken cancellationToken)
     {
-        var host = new CodexDesktopExtensionHost(new Dictionary<string, string>(StringComparer.Ordinal) { [ExtensionId] = ScriptHash });
+        var host = new CodexDesktopExtensionHost(new Dictionary<string, string>(StringComparer.Ordinal) { [ExtensionId] = package.Sha256 });
         var result = await host.InstallOrUpdateAsync(package, version, renderer, cancellationToken).ConfigureAwait(false);
         if (!result.Succeeded) return result;
 

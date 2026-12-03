@@ -92,14 +92,19 @@ function setup(lang = 'en', { initialDraft, manager, queryClient } = {}) {
   const document = { documentElement, body, head, createElement: element,
     querySelectorAll: selector => selector === 'main [data-codex-composer][contenteditable=true]' ? [editor]
       : selector === 'button[aria-label][data-state]' ? [nativeProfile] : [] };
-  const source = script.replace("import('/assets/348410.f0081c7d18.js')", 'loadNativeModules()');
-  assert.notEqual(source, script, 'the verified native module loader must be exercised');
-  const loadNativeModules = async () => ({ __webpack_require__: module => {
-    if (module === 'bB0J') return { lv: () => ({ scope: { get: () => manager,
-      queryClient: queryClient ?? { resetQueries: async () => {} } } }) };
-    if (module === 'Dgwo') return { p: 'native-manager' };
-    throw new Error(`Unexpected native module: ${module}`);
-  } });
+  const entrySlot = '/* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null';
+  assert.ok(script.includes(entrySlot) && script.includes('import(runtimeEntry)'), 'the verified native module loader must be exercised');
+  const runtimeEntry = '/assets/348410.edd33fd3e8.js';
+  const source = script.replace(entrySlot, JSON.stringify(runtimeEntry)).replace('import(runtimeEntry)', 'loadNativeModules(runtimeEntry)');
+  const loadNativeModules = async entry => {
+    assert.equal(entry, runtimeEntry);
+    return { __webpack_require__: module => {
+      if (module === 'bB0J') return { lv: () => ({ scope: { get: () => manager,
+        queryClient: queryClient ?? { resetQueries: async () => {} } } }) };
+      if (module === 'Dgwo') return { p: 'native-manager' };
+      throw new Error(`Unexpected native module: ${module}`);
+    } };
+  };
   const extension = runInNewContext(source, { document, loadNativeModules, location: { href: 'app://-/index.html' },
     window: { electronBridge: { sendMessageFromView() {} }, dispatchEvent: event => {
       if (event.type === 'ccc-managed-api-usage-scope') usageChanges.push(usageScope());

@@ -161,18 +161,19 @@ public sealed class CodexDesktopLifecycleTests
     }
 
     [Theory]
-    [InlineData("26.1120.6357.0", "app.asar", true)]
-    [InlineData("26.1123.12889.0", "webview.asar", false)]
-    [InlineData("26.1123.13983.0", "webview.asar", true)]
-    [InlineData("26.1123.13984.0", "app.asar", false)]
-    public void ManagedDesktopTransportRequiresAnExactBuild(string build, string archive, bool hasRecipe)
+    [InlineData("26.1120.6357.0", "app.asar", "/assets/348410.f0081c7d18.js")]
+    [InlineData("26.1123.12889.0", "webview.asar", null)]
+    [InlineData("26.1123.13983.0", "webview.asar", "/assets/348410.edd33fd3e8.js")]
+    [InlineData("26.1123.13984.0", "app.asar", null)]
+    public void ManagedDesktopTransportRequiresAnExactBuild(string build, string archive, string? runtimeEntry)
     {
         var version = Version.Parse(build);
         var installation = new CodexDesktopInstallation(
             "OpenAI.Codex", "OpenAI.Codex_2p2nqsd0c76g0", "synthetic", "synthetic", "ChatGPT.exe", version);
 
         Assert.Equal(archive, CodexManagedDesktopRecipe.RendererArchiveName(version));
-        Assert.Equal(OperatingSystem.IsWindows() && hasRecipe, CodexManagedDesktopBackend.Supports(installation));
+        Assert.Equal(runtimeEntry, CodexManagedDesktopRecipe.For(version)?.ManagedProfilesRuntimeEntry);
+        Assert.Equal(OperatingSystem.IsWindows() && runtimeEntry is not null, CodexManagedDesktopBackend.Supports(installation));
     }
 
     [Fact]
