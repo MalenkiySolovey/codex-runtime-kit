@@ -1,3 +1,8 @@
+using System.Security.Cryptography;
+using Codex.RuntimeKit.AppServer;
+using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Desktop.Discovery;
+
 namespace Codex.RuntimeKit.Desktop.Compatibility;
 
 public enum CodexDesktopCompatibilityState
@@ -5,6 +10,44 @@ public enum CodexDesktopCompatibilityState
     Supported = 0,
     Unsupported = 1,
     Unverified = 2,
+}
+
+internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string CliSha256, string AppArchiveSha256,
+    string? WebviewArchiveSha256 = null)
+{
+    private static readonly Version Baseline = new(26, 1120, 6357, 0);
+    private static readonly Version PreviousSplitRenderer = new(26, 1123, 12889, 0);
+    private static readonly Version CurrentStore = new(26, 1123, 13983, 0);
+    private static readonly CodexManagedDesktopRecipe BaselineRecipe = new(
+        CodexMultiplexerProtocol.NativeVersion, "2A1EC3F1DD463FD30224BE4C0C67D3FE83D3D863A3D7539CCAD366952436D2AA",
+        "C524092E7DF40F372081771FE2AFE1B2FDF4920C6DF014C5432B4517A5330BA0");
+    private static readonly CodexManagedDesktopRecipe CurrentStoreRecipe = new(
+        "0.173.0-alpha.4.1", "6C6B97A54DB72D435DAD217F7A428ADD2B40318F4CB077409AD1945BD7923541",
+        "3242972EDAA620CCB7D50A7BD5CC6C62815D0334ADE4303808911E483AE8AED9",
+        "5609FFC31BE92C3FEA3193BEC625386595BDB74B84C48916C096D6EBE191C578");
+
+    internal static CodexManagedDesktopRecipe? For(Version? desktopVersion)
+    {
+        if (desktopVersion == Baseline) return BaselineRecipe;
+        return desktopVersion == CurrentStore ? CurrentStoreRecipe : null;
+    }
+
+    internal static string RendererArchiveName(Version desktopVersion) =>
+        desktopVersion == PreviousSplitRenderer || For(desktopVersion)?.WebviewArchiveSha256 is not null
+            ? "webview.asar"
+            : "app.asar";
+
+    internal string GetVerifiedCliPath(CodexDesktopInstallation installation)
+    {
+        if (!new CodexDesktopDiscovery().IsVerifiedInstallation(installation))
+            throw new NotSupportedException("The installed Codex Desktop identity could not be verified.");
+        var executable = Path.Combine(Path.GetDirectoryName(installation.ExecutablePath)!, "resources", "codex.exe");
+        CodexProfileFiles.ValidateLocalPath(executable);
+        using var stream = File.OpenRead(executable);
+        if (Convert.ToHexString(SHA256.HashData(stream)) != CliSha256)
+            throw new NotSupportedException("The installed App Server does not match the qualified Desktop build.");
+        return executable;
+    }
 }
 
 public sealed record CodexDesktopCompatibilityRule(

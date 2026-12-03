@@ -3,6 +3,7 @@ using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Desktop.Compatibility;
 using Codex.RuntimeKit.Desktop.Discovery;
 using Codex.RuntimeKit.Desktop.Lifecycle;
 using Codex.RuntimeKit.Lifecycle;
@@ -36,6 +37,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         capabilities = new { experimentalApi = true },
     });
 
+    private readonly string _protocolVersion = NativeVersion;
     private readonly CodexManagedWorkspace _workspace;
     private readonly CodexThreadBindings _bindings;
     private readonly CodexProfileRevisionStore _store;
@@ -79,6 +81,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         : this(workspace, store, profiles, defaultProfileId, project, privateDirectory,
             CreateNativeStarter(installation, workspace, store, project, observer), workerCapacity)
     {
+        _protocolVersion = CodexManagedDesktopRecipe.For(installation.Version)!.ProtocolVersion;
         _startWorkspaceReader = CreateWorkspaceReaderStarter(installation, workspace, project, observer);
     }
 
@@ -124,9 +127,10 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         CreateNativeStarter(CodexDesktopInstallation installation, CodexManagedWorkspace workspace,
             CodexProfileRevisionStore store, string project, IAppServerProcessLifecycleObserver? observer)
     {
-        if (!CodexManagedDesktopBackend.Supports(installation) || !new CodexDesktopDiscovery().IsVerifiedInstallation(installation))
+        var recipe = CodexManagedDesktopRecipe.For(installation.Version);
+        if (!OperatingSystem.IsWindows() || recipe is null)
             throw new NotSupportedException("The installed Desktop has no qualified multi-provider App Server contract.");
-        var executable = Path.Combine(Path.GetDirectoryName(installation.ExecutablePath)!, "resources", "codex.exe");
+        var executable = recipe.GetVerifiedCliPath(installation);
         return async (profile, revision, directory, token) => await CodexVerifiedNativeWorker.StartAsync(executable,
             workspace, store, revision, project, directory, observer, profile.BindAuthorizationAsync, token).ConfigureAwait(false);
     }
@@ -346,8 +350,12 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         Action<DesktopAccountPublication>? trackDesktopAccount)
     {
         var fromDesktop = desktopConnection is not null;
-        if (desktopConnection is { } defaultsConnection && method == "config/batchWrite")
-            return await ApplyDesktopDefaultsAsync(defaultsConnection, parameters, cancellationToken).ConfigureAwait(false);
+        if (desktopConnection is { } connection && method == "config/batchWrite")
+        {
+            if (TryReadDesktopPreferenceEdits(parameters, out var preferences))
+                return await WriteDesktopPreferencesAsync(connection, preferences, cancellationToken).ConfigureAwait(false);
+            return await ApplyDesktopDefaultsAsync(connection, parameters, cancellationToken).ConfigureAwait(false);
+        }
         var scope = Classify(method);
         var askedThread = ReadGuid(parameters, "threadId");
         Guid? thread = askedThread is { } asked ? _bindings.CurrentNativeIdOf(asked) : null;
@@ -830,11 +838,11 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         _capacity.Release();
     }
 
-    private static void VerifyVersion(JsonElement initialize)
+    private void VerifyVersion(JsonElement initialize)
     {
         var agent = ReadString(initialize, "userAgent");
         if (agent is null || !agent.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                .Any(part => part.EndsWith("/" + NativeVersion, StringComparison.Ordinal)))
+                .Any(part => part.EndsWith("/" + _protocolVersion, StringComparison.Ordinal)))
             throw new NotSupportedException("The owned App Server reported a different protocol version.");
     }
 

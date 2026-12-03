@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Codex.RuntimeKit.Desktop.Compatibility;
 using Codex.RuntimeKit.Desktop.DebugTransport;
 using Codex.RuntimeKit.Desktop.Discovery;
 using Codex.RuntimeKit.Desktop.Lifecycle;
@@ -126,12 +127,17 @@ public sealed class CodexDesktopLifecycleTests
         Assert.False(CodexDesktopManagedLauncher.HasExpectedExecutable(process, Path.Combine(Path.GetTempPath(), "ChatGPT.exe")));
     }
 
-    [Fact]
-    public void ParentLifetime_ReplacesOnlyTheOwnedSupervisorOnTheVerifiedBuild()
+    [Theory]
+    [InlineData("26.1117.4957.0")]
+    [InlineData("26.1120.6357.0")]
+    [InlineData("26.1123.12889.0")]
+    [InlineData("26.1123.13983.0")]
+    public void ParentLifetime_ReplacesOnlyTheOwnedSupervisorOnTheVerifiedBuild(string build)
     {
+        var version = Version.Parse(build);
         var installation = new CodexDesktopInstallation(
             "OpenAI.Codex", "OpenAI.Codex_2p2nqsd0c76g0", "synthetic", "synthetic",
-            "ChatGPT.exe", new Version(26, 1117, 4957, 0));
+            "ChatGPT.exe", version);
         var start = new ProcessStartInfo { FileName = installation.ExecutablePath };
         start.Environment["CODEX_ELECTRON_DEV_PARENT_PID"] = "1";
         start.Environment["CODEX_ELECTRON_DEV_WEBVIEW_PID"] = "2";
@@ -146,9 +152,27 @@ public sealed class CodexDesktopLifecycleTests
             Assert.Equal("1234", parentId);
         }
 
-        var unverifiedBuild = installation with { Version = new Version(26, 1117, 4958, 0) };
+        var unverifiedBuild = installation with
+        {
+            Version = new Version(version.Major, version.Minor, version.Build + 1, version.Revision),
+        };
         Assert.False(CodexDesktopParentLifetime.ConfigureLaunch(start, unverifiedBuild, 1234));
         Assert.False(start.Environment.ContainsKey("CODEX_ELECTRON_DEV_PARENT_PID"));
+    }
+
+    [Theory]
+    [InlineData("26.1120.6357.0", "app.asar", true)]
+    [InlineData("26.1123.12889.0", "webview.asar", false)]
+    [InlineData("26.1123.13983.0", "webview.asar", true)]
+    [InlineData("26.1123.13984.0", "app.asar", false)]
+    public void ManagedDesktopTransportRequiresAnExactBuild(string build, string archive, bool hasRecipe)
+    {
+        var version = Version.Parse(build);
+        var installation = new CodexDesktopInstallation(
+            "OpenAI.Codex", "OpenAI.Codex_2p2nqsd0c76g0", "synthetic", "synthetic", "ChatGPT.exe", version);
+
+        Assert.Equal(archive, CodexManagedDesktopRecipe.RendererArchiveName(version));
+        Assert.Equal(OperatingSystem.IsWindows() && hasRecipe, CodexManagedDesktopBackend.Supports(installation));
     }
 
     [Fact]

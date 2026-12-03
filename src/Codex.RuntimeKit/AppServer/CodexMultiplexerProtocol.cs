@@ -16,10 +16,9 @@ internal enum CodexRpcScope
     ScheduledWork,
 }
 
-// Windows Store 26.1120.6357.0 / codex-cli 0.171.0-alpha.13.2.
+// Classifies methods shared by the explicitly matched managed Desktop builds.
 internal static class CodexMultiplexerProtocol
 {
-    internal const string DesktopVersion = "26.1120.6357.0";
     internal const string NativeVersion = "0.171.0-alpha.13.2";
     internal const string ThreadSettingsUpdated = "thread/settings/updated";
 

@@ -30,8 +30,8 @@ public sealed partial class CodexAppServerMultiplexer
         {
             if (!CryptographicOperations.FixedTimeEquals(expected, Hash(executable)))
                 throw new InvalidDataException("The installed Codex runtime changed.");
-            // This process can read native workspace records through a fixed allowlist. It has no provider
-            // configuration, imported authorization, credentials, inference or write admission.
+            // This process has no imported authorization or inference admission. Its workspace operations
+            // are allowlisted, including the two verified native Desktop preferences.
             const string configuration = """
                 sandbox_mode = "read-only"
                 approval_policy = "on-request"
@@ -107,7 +107,7 @@ public sealed partial class CodexAppServerMultiplexer
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<T> WithWorkspaceReaderAsync<T>(Func<ICodexAppServerRequests, CancellationToken, Task<T>> read,
+    private async Task<T> WithWorkspaceReaderAsync<T>(Func<ICodexAppServerRequests, CancellationToken, Task<T>> useControl,
         CancellationToken cancellationToken)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
@@ -118,7 +118,7 @@ public sealed partial class CodexAppServerMultiplexer
         {
             var native = await GetWorkspaceReaderAsync(lifetime.Token).ConfigureAwait(false);
             using var control = await CodexVerifiedNativeWorker.OpenControlAsync(native, lifetime.Token).ConfigureAwait(false);
-            return await read(control, lifetime.Token).ConfigureAwait(false);
+            return await useControl(control, lifetime.Token).ConfigureAwait(false);
         }
         finally { _workspaceReaderGate.Release(); }
     }

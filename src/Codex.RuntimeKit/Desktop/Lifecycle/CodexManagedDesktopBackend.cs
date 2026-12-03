@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Codex.RuntimeKit.AppServer;
 using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Desktop.Compatibility;
 using Codex.RuntimeKit.Desktop.DebugTransport;
 using Codex.RuntimeKit.Desktop.Discovery;
 using Codex.RuntimeKit.Lifecycle;
@@ -64,7 +65,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     }
 
     public static bool Supports(CodexDesktopInstallation? installation) =>
-        OperatingSystem.IsWindows() && installation?.Version == Version.Parse(CodexMultiplexerProtocol.DesktopVersion);
+        OperatingSystem.IsWindows() && CodexManagedDesktopRecipe.For(installation?.Version) is not null;
 
     public Uri DesktopEndpoint =>
         new UriBuilder(_server.Urls.Single()) { Scheme = "ws", Path = _path }.Uri;
@@ -128,7 +129,10 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         Func<CodexProfileRevision, ICodexAppServerRequests, CancellationToken, Task>? bindAuthorization,
         CancellationToken cancellationToken)
     {
-        if (!Supports(installation)) throw new NotSupportedException("This Desktop App Server contract has not been qualified.");
+        var recipe = CodexManagedDesktopRecipe.For(installation.Version);
+        if (!OperatingSystem.IsWindows() || recipe is null)
+            throw new NotSupportedException("This Desktop App Server contract has not been qualified.");
+        recipe.GetVerifiedCliPath(installation);
         if ((initial.CatalogPath is null) != (bindAuthorization is not null))
             throw new InvalidDataException("The native authorization does not match the selected profile kind.");
         var backend = new CodexManagedDesktopBackend(installation, workspace, store, project, workerDirectory, observer, bindAuthorization);

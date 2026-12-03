@@ -623,6 +623,89 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Fact]
+    public async Task DesktopPreferencesUseOnlyTheVerifiedWorkspaceUserLayer()
+    {
+        var path = string.Empty;
+        var layerPath = string.Empty;
+        var current = 0;
+        var writes = new List<JsonElement>();
+        var preferences = new Dictionary<string, JsonElement>
+        {
+            ["unrelated"] = JsonSerializer.SerializeToElement("keep")
+        };
+        object WorkspaceConfig(string method, JsonElement parameters)
+        {
+            if (method == "config/read")
+            {
+                return new
+                {
+                    layers = new[] { new {
+                        name = new { type = "user", file = layerPath }, version = $"v{current}",
+                        config = new { desktop = preferences },
+                    } },
+                };
+            }
+
+            Assert.Equal("config/batchWrite", method);
+            Assert.Equal($"v{current}", ReadString(parameters, "expectedVersion"));
+            Assert.Equal(JsonValueKind.Undefined, Property(parameters, "filePath").ValueKind);
+            Assert.Equal(JsonValueKind.False, Property(parameters, "reloadUserConfig").ValueKind);
+            var batch = parameters.GetProperty("edits");
+            writes.Add(batch);
+            foreach (var edit in batch.EnumerateArray())
+            {
+                var key = edit.GetProperty("keyPath").GetString()!["desktop.".Length..];
+                var value = edit.GetProperty("value");
+                if (value.ValueKind == JsonValueKind.Null) preferences.Remove(key);
+                else preferences[key] = value;
+            }
+            return new { status = "ok", version = $"v{++current}", filePath = path };
+        }
+
+        await using var fixture = new Fixture(withDefaults: true, workspaceConfigRpc: WorkspaceConfig);
+        path = layerPath = fixture.WorkspaceConfigPath;
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var thread = await desktop.StartThreadAsync();
+        await desktop.CallAsync("turn/start", new { threadId = thread });
+        var active = Assert.IsType<CodexMultiplexerExecutionStatus>(fixture.Router.GetExecution(thread));
+        fixture.Router.SetDefaultProfile(fixture.B);
+        var profile = fixture.PreparedFiles[fixture.A].ConfigurationPath;
+        var originalProfile = await File.ReadAllTextAsync(profile, fixture.Token);
+        static object Edit(string key, string? value) => new { keyPath = key, value, mergeStrategy = "replace" };
+        const string write = "config/batchWrite";
+
+        var ru = Edit("desktop.localeOverride", "ru");
+        var light = Edit("desktop.appearanceTheme", "light");
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() => fixture.Router.RequestAsync(write,
+            JsonSerializer.SerializeToElement(new { edits = new[] { ru } }), cancellationToken: fixture.Token));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru, Edit("approval_policy", "never") } }));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru, ru } }));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { Edit("desktop.localeOverride", "../en-US") } }));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { Edit("desktop.appearanceTheme", "sepia") } }));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru }, filePath = profile }));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { light }, reloadUserConfig = true }));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru }, expectedVersion = "another-version" }));
+
+        layerPath = profile;
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru } }));
+        Assert.Empty(writes);
+        layerPath = path;
+
+        var saved = await desktop.CallAsync(write, new { edits = new[] { ru, light } });
+        Assert.Equal("v1", ReadString(saved, "version"));
+        Assert.Equal("ru", preferences["localeOverride"].GetString());
+        Assert.Equal("light", preferences["appearanceTheme"].GetString());
+        var reset = await desktop.CallAsync(write, new { edits = new[] { Edit("desktop.localeOverride", null) } });
+        Assert.Equal("v2", ReadString(reset, "version"));
+        Assert.False(preferences.ContainsKey("localeOverride"));
+        Assert.Equal("keep", preferences["unrelated"].GetString());
+        Assert.Equal(originalProfile, await File.ReadAllTextAsync(profile, fixture.Token));
+        Assert.Equal(active, fixture.Router.GetExecution(thread));
+        var worker = Assert.Single(fixture.Processes.Values);
+        Assert.DoesNotContain(write, worker.Methods);
+    }
+
+    [Fact]
     public async Task DesktopDefaultsCannotGrantAComposerThatChangedWhileTheCatalogWasLoading()
     {
         await using var fixture = new Fixture(withDefaults: true);
@@ -924,11 +1007,12 @@ public sealed class CodexAppServerMultiplexerTests
         public CodexMultiplexerRegistration[] Registrations { get; }
         public CancellationToken Token => _stop.Token;
         public string Project => _directory.Path;
+        public string WorkspaceConfigPath => Path.Combine(_directory.Path, "native", "config.toml");
         public CodexAppServerMultiplexer Router { get; }
         private Task? _front;
 
         public Fixture(int extraProfiles = 0, bool allEnabled = true, bool withDefaults = false, bool officialProfiles = false,
-            bool apiUsage = false)
+            bool apiUsage = false, Func<string, JsonElement, object>? workspaceConfigRpc = null)
         {
             var profileRoot = Path.Combine(_directory.Path, "profiles");
             var catalogRoot = Path.Combine(_directory.Path, "catalogs");
@@ -987,7 +1071,9 @@ public sealed class CodexAppServerMultiplexerTests
                 Registrations, handshakeProfile, _directory.Path, Path.Combine(_directory.Path, "private"),
                 (profile, _, _, _) => Task.FromResult<ICodexMultiplexerProcess>(Processes.AddOrUpdate(profile.ProfileId,
                     id => new NativeFixture(id, Threads, withDefaults), (id, current) =>
-                        current.HasExited ? new(id, Threads, withDefaults) : current)), workerCapacity: 2);
+                        current.HasExited ? new(id, Threads, withDefaults) : current)), workerCapacity: 2,
+                startWorkspaceReader: workspaceConfigRpc is null ? null : (_, _) =>
+                    Task.FromResult<ICodexMultiplexerProcess>(new NativeFixture(Guid.Empty, Threads, false, workspaceConfigRpc)));
         }
 
         public async Task<DesktopFixture> OpenDesktopAsync(SendBarrier? barrier = null)
@@ -1012,7 +1098,8 @@ public sealed class CodexAppServerMultiplexerTests
         }
     }
 
-    private sealed class NativeFixture(Guid profile, ConcurrentDictionary<Guid, Guid> threads, bool withDefaults) : ICodexMultiplexerProcess
+    private sealed class NativeFixture(Guid profile, ConcurrentDictionary<Guid, Guid> threads, bool withDefaults,
+        Func<string, JsonElement, object>? workspaceConfigRpc = null) : ICodexMultiplexerProcess
     {
         private readonly CancellationTokenSource _stop = new();
         private readonly SemaphoreSlim _send = new(1, 1);
@@ -1114,6 +1201,7 @@ public sealed class CodexAppServerMultiplexerTests
                         "account/read" => new { account = new { type = "chatgpt", email = profile.ToString("D"), planType = "plus" }, requiresOpenaiAuth = true },
                         "account/rateLimits/read" => new { rateLimits = new { primary = new { usedPercent = 17 } } },
                         "getAuthStatus" => new { authMethod = "chatgptAuthTokens", authToken = "do-not-return-fixture", requiresOpenaiAuth = true },
+                        "config/read" or "config/batchWrite" when workspaceConfigRpc is not null => workspaceConfigRpc(method, parameters),
                         "config/read" => new
                         {
                             config = new

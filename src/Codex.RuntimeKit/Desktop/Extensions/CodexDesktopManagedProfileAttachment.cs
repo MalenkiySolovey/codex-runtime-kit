@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Codex.RuntimeKit.AppServer;
 using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Desktop.Compatibility;
 using Codex.RuntimeKit.Desktop.DebugTransport;
 using Codex.RuntimeKit.Desktop.Discovery;
 using static Codex.RuntimeKit.AppServer.CodexMultiplexerProtocol;
@@ -16,12 +17,10 @@ public sealed record CodexManagedConnectionLabel(Guid ProfileId, string Label, b
 public sealed class CodexDesktopManagedProfileAttachment
 {
     private const string ExtensionId = "ccc.managed-profiles";
-    private const string ArchiveHash = "C524092E7DF40F372081771FE2AFE1B2FDF4920C6DF014C5432B4517A5330BA0";
     internal const string ScriptHash = "45ED6CA0B0003AB0999E578D400F6EA6209ECA8EFF71F9DF69A59AECA0CC80B4";
     internal const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopManagedProfiles.js";
     private const string ActionUnavailable = "The selected profile action is unavailable.";
     private const int PageSize = 32;
-    private static readonly Version VerifiedVersion = new(26, 1120, 6357, 0);
     private const string ReadInteraction = """
         (() => location.href === 'app://-/index.html' ?
             window.__CODEX_RUNTIME_KIT_EXTENSIONS__?.['ccc.managed-profiles']?.consume?.() ?? null : null)()
@@ -36,7 +35,8 @@ public sealed class CodexDesktopManagedProfileAttachment
         ArgumentNullException.ThrowIfNull(multiplexer);
         ArgumentNullException.ThrowIfNull(readLabels);
         ArgumentNullException.ThrowIfNull(selectDefault);
-        if (installation.Version != VerifiedVersion || !await VerifyArchiveAsync(installation, cancellationToken).ConfigureAwait(false))
+        var recipe = CodexManagedDesktopRecipe.For(installation.Version);
+        if (recipe is null || !await VerifyArchivesAsync(installation, recipe, cancellationToken).ConfigureAwait(false))
             return new(CodexDesktopExtensionResultState.Rejected, "desktop.managed-profiles.version-unverified");
 
         using var resource = typeof(CodexDesktopManagedProfileAttachment).Assembly.GetManifestResourceStream(ResourceName);
@@ -44,7 +44,8 @@ public sealed class CodexDesktopManagedProfileAttachment
             return new(CodexDesktopExtensionResultState.Failed, "desktop.managed-profiles.resource-missing");
         using var reader = new StreamReader(resource);
         var source = (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).ReplaceLineEndings("\n");
-        var package = new CodexDesktopExtensionPackage(ExtensionId, new(1, 3), VerifiedVersion, VerifiedVersion, ScriptHash, source)
+        var package = new CodexDesktopExtensionPackage(
+            ExtensionId, new(1, 3), installation.Version, installation.Version, ScriptHash, source)
         {
             RestorePayloadOnReload = false,
             RequiresProfileFolderToolbar = true,
@@ -504,12 +505,22 @@ public sealed class CodexDesktopManagedProfileAttachment
     private static string AppendState(string? label, string english, string russian) =>
         $"{label ?? "Codex"} · {(System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru" ? russian : english)}";
 
-    private static async Task<bool> VerifyArchiveAsync(CodexDesktopInstallation installation, CancellationToken token)
+    private static async Task<bool> VerifyArchivesAsync(CodexDesktopInstallation installation, CodexManagedDesktopRecipe recipe,
+        CancellationToken token)
     {
         if (!new CodexDesktopDiscovery().IsVerifiedInstallation(installation)) return false;
-        var path = Path.Combine(Path.GetDirectoryName(installation.ExecutablePath)!, "resources", "app.asar");
-        await using var file = File.OpenRead(path);
-        return Convert.ToHexString(await SHA256.HashDataAsync(file, token).ConfigureAwait(false)) == ArchiveHash;
+        var resources = Path.Combine(Path.GetDirectoryName(installation.ExecutablePath)!, "resources");
+        return await MatchesAsync("app.asar", recipe.AppArchiveSha256).ConfigureAwait(false) &&
+            (recipe.WebviewArchiveSha256 is not { } expected || await MatchesAsync("webview.asar", expected).ConfigureAwait(false));
+
+        async Task<bool> MatchesAsync(string name, string expected)
+        {
+            var path = Path.Combine(resources, name);
+            if (!File.Exists(path)) return false;
+            CodexProfileFiles.ValidateLocalPath(path);
+            await using var file = File.OpenRead(path);
+            return Convert.ToHexString(await SHA256.HashDataAsync(file, token).ConfigureAwait(false)) == expected;
+        }
     }
 
     private sealed record View(string Key, Guid? ThreadId, string? DraftId);

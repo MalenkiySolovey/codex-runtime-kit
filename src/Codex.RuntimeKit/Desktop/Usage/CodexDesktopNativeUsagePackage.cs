@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Codex.RuntimeKit.Desktop.Compatibility;
 using Codex.RuntimeKit.Desktop.Discovery;
 using Codex.RuntimeKit.Desktop.Extensions;
 
@@ -23,7 +24,6 @@ public sealed partial class CodexDesktopNativeUsagePackage(ICodexDesktopStorePac
     private const int MaximumAssetBytes = 4 * 1024 * 1024;
     private const long MaximumScanBytes = 512L * 1024 * 1024;
     private static readonly Version RecipeVersion = new(2, 5, 0);
-    private static readonly Version SplitRendererVersion = new(26, 1123, 12889, 0);
     private static readonly UTF8Encoding SourceEncoding = new(false, true);
     private readonly ICodexDesktopStorePackageVerifier _verifier = verifier ?? throw new ArgumentNullException(nameof(verifier));
     private readonly Dictionary<ArchiveIdentity, Resolution> _recipes = [];
@@ -38,7 +38,7 @@ public sealed partial class CodexDesktopNativeUsagePackage(ICodexDesktopStorePac
     {
         try
         {
-            var archiveName = installation.Version == SplitRendererVersion ? "webview.asar" : "app.asar";
+            var archiveName = CodexManagedDesktopRecipe.RendererArchiveName(installation.Version);
             var archivePath = Path.Combine(Path.GetDirectoryName(installation.ExecutablePath)!, "resources", archiveName);
             var info = new FileInfo(archivePath);
             if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0 ||
