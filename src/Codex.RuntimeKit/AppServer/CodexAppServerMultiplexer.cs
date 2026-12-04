@@ -38,6 +38,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     });
 
     private readonly string _protocolVersion = NativeVersion;
+    private readonly bool _hasBrowserToolConfig;
     private readonly CodexManagedWorkspace _workspace;
     private readonly CodexThreadBindings _bindings;
     private readonly CodexProfileRevisionStore _store;
@@ -81,7 +82,9 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         : this(workspace, store, profiles, defaultProfileId, project, privateDirectory,
             CreateNativeStarter(installation, workspace, store, project, observer), workerCapacity)
     {
-        _protocolVersion = CodexManagedDesktopRecipe.For(installation.Version)!.ProtocolVersion;
+        var recipe = CodexManagedDesktopRecipe.For(installation.Version)!;
+        _protocolVersion = recipe.ProtocolVersion;
+        _hasBrowserToolConfig = recipe.HasBrowserToolConfig;
         _startWorkspaceReader = CreateWorkspaceReaderStarter(installation, workspace, project, observer);
     }
 
@@ -818,7 +821,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             var config = _store.ReadEffectiveConfiguration(revision);
             var provider = CodexProfileConfiguration.ReadProvider(config);
             var scope = new CodexDesktopThreadScope(_bindings, revision, provider,
-                CodexProfileConfiguration.ReadModelSettings(config).Model, entry.WorkerId, multiplexed: true);
+                CodexProfileConfiguration.ReadModelSettings(config).Model, entry.WorkerId, multiplexed: true,
+                hasBrowserToolConfig: _hasBrowserToolConfig);
             // A previous exit cannot attest to a writer that is about to accept native requests.
             _bindings.InvalidateIdleRetirement(entry.Id);
             return new(this, native, socket, result, revision, entry.WorkerId, generation, scope, provider);

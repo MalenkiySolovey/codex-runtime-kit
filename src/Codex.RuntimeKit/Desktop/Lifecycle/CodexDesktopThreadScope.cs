@@ -8,7 +8,7 @@ namespace Codex.RuntimeKit.Desktop.Lifecycle;
 
 /// <summary>Admits one profile's native threads on an owned Desktop connection.</summary>
 internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, CodexProfileRevision revision,
-    string providerId, string? defaultModel, Guid workerId, bool multiplexed = false) : IDisposable
+    string providerId, string? defaultModel, Guid workerId, bool multiplexed = false, bool hasBrowserToolConfig = false) : IDisposable
 {
     private const string ConfiguredEffort = "model_reasoning_effort";
 
@@ -99,7 +99,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         }
 
         var hasToolOverrides = parameters.TryGetProperty("config", out var config) && config.ValueKind == JsonValueKind.Object &&
-            config.EnumerateObject().Any(property => IsDesktopToolOverride(property.Name));
+            config.EnumerateObject().Any(IsDesktopToolOverride);
         var removeLegacyPath = method.ValueEquals("thread/resume") && parameters.TryGetProperty("path", out var path) &&
             path.ValueKind != JsonValueKind.Null;
         // Native resume otherwise restores a model saved in the rollout before the profile revision changed.
@@ -120,7 +120,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             var nativeConfig = nativeParameters["config"]!.AsObject();
             foreach (var property in config.EnumerateObject())
             {
-                if (IsDesktopToolOverride(property.Name)) nativeConfig.Remove(property.Name);
+                if (IsDesktopToolOverride(property)) nativeConfig.Remove(property.Name);
             }
         }
         if (effort is not null)
@@ -279,10 +279,11 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
 
     private static bool IsThreadPreparation(string? method) => method is "thread/start" or "thread/resume" or "thread/fork";
 
-    private static bool IsDesktopToolOverride(string name) => name is
+    private bool IsDesktopToolOverride(JsonProperty property) => property.Name is
         "apps.connector_openai_olympic.default_tools_approval_mode" or "apps.connector_openai_olympic.approvals_reviewer" or
         "mcp_servers.cua_repl" or "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled_tools" or
-        "apps.connector_openai_pages.tools" or "features.request_permissions_tool";
+        "apps.connector_openai_pages.tools" or "features.request_permissions_tool" ||
+        hasBrowserToolConfig && property is { Name: "mcp_servers.node_repl", Value.ValueKind: JsonValueKind.Object };
 
     private bool HasBoundRoute(string method, JsonElement parameters, Guid? thread, ref ModelSelection selection)
     {
@@ -297,7 +298,10 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         foreach (var property in config.EnumerateObject())
         {
             if (!IsThreadPreparation(method)) return false;
-            if (IsDesktopToolOverride(property.Name)) continue;
+            if (IsDesktopToolOverride(property)) continue;
+            // The Store host sends this opt-out when it cannot read the connector's approval configuration.
+            if (hasBrowserToolConfig && property is { Name: "apps.connector_openai_olympic.enabled", Value.ValueKind: JsonValueKind.False })
+                continue;
             if (property.Name != ConfiguredEffort || property.Value.ValueKind != JsonValueKind.String ||
                 property.Value.GetString() is not { Length: > 0 } configured || selection.Effort is not null && selection.Effort != configured)
                 return false;

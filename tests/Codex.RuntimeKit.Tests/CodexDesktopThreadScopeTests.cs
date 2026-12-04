@@ -167,6 +167,40 @@ public sealed class CodexDesktopThreadScopeTests
     }
 
     [Fact]
+    public void CurrentStoreComposerKeepsManagedToolPolicyAndHonorsConnectorOptOut()
+    {
+        using var directory = new TemporaryDirectory();
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        var revision = Revision(Guid.NewGuid());
+        using var current = new CodexDesktopThreadScope(bindings, revision, "bound-provider", "bound-model", Guid.NewGuid(),
+            multiplexed: true, hasBrowserToolConfig: true);
+        using var legacy = new CodexDesktopThreadScope(bindings, revision, "bound-provider", "bound-model", Guid.NewGuid(),
+            multiplexed: true);
+        var overrides = new Dictionary<string, object>
+        {
+            ["mcp_servers.node_repl"] = new { command = "desktop-tool", env = new { DESKTOP_PIPE = "private-pipe" } },
+            ["apps.connector_openai_olympic.enabled"] = false,
+            ["model_reasoning_effort"] = "medium",
+        };
+        var start = Request(1, "thread/start", new { model = "bound-model", config = overrides });
+        Assert.False(legacy.TryAdmit(start));
+        Assert.True(current.TryAdmit(start));
+        using var forwarded = JsonDocument.Parse(current.PrepareNativeRequest(start, JsonSerializer.SerializeToUtf8Bytes(start)));
+        var nativeConfig = forwarded.RootElement.GetProperty("params").GetProperty("config");
+        Assert.False(nativeConfig.TryGetProperty("mcp_servers.node_repl", out _));
+        Assert.False(nativeConfig.GetProperty("apps.connector_openai_olympic.enabled").GetBoolean());
+        Assert.Equal("medium", nativeConfig.GetProperty("model_reasoning_effort").GetString());
+
+        overrides["apps.connector_openai_olympic.enabled"] = true;
+        Assert.False(current.TryAdmit(Request(2, "thread/start", new { config = overrides })));
+        overrides["apps.connector_openai_olympic.enabled"] = false;
+        overrides["mcp_servers.node_repl.command"] = "different-command";
+        Assert.False(current.TryAdmit(Request(3, "thread/start", new { config = overrides })));
+        overrides.Remove("mcp_servers.node_repl.command");
+        Assert.False(current.TryAdmit(Request(4, "thread/start", new { modelProvider = "foreign-provider", config = overrides })));
+    }
+
+    [Fact]
     public void StockResumeMayEchoOnlyItsOwnNativeRolloutAndCannotReplaceHistory()
     {
         using var directory = new TemporaryDirectory();
