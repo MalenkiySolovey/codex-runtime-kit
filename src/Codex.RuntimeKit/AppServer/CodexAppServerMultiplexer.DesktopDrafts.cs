@@ -34,22 +34,26 @@ public sealed partial class CodexAppServerMultiplexer
                 return null;
             var profile = pinnedProfile ?? _defaultProfile;
             if (!_enabledProfiles.Contains(profile)) return null;
-            var now = DateTimeOffset.UtcNow;
+            var now = _draftTimeProvider.GetUtcNow();
+            DesktopDraftTicket? previousTicket = null;
             if (_desktopDraftStarts.TryGetValue(draftId, out var issued))
             {
                 if (issued.Claimed) return null;
-                if (issued.Connection == connection && issued.AdmissionRevision == admissionRevision &&
-                    issued.Profile == profile && issued.Expires > now.AddSeconds(30))
-                    return issued.Ticket;
+                if (issued.Connection == connection && issued.AdmissionRevision == admissionRevision && issued.Profile == profile)
+                {
+                    if (issued.Ticket.Expires > now.AddSeconds(30)) return issued.Ticket.Value;
+                    // The native host can still be preparing a start with the previous ticket.
+                    if (issued.Ticket.Expires > now) previousTicket = issued.Ticket;
+                }
             }
             else if (_desktopDraftStarts.Count >= 64)
             {
-                var oldest = _desktopDraftStarts.MinBy(entry => entry.Value.Expires);
+                var oldest = _desktopDraftStarts.MinBy(entry => entry.Value.Ticket.Expires);
                 _desktopDraftStarts.Remove(oldest.Key);
             }
-            var ticket = Guid.NewGuid().ToString("N");
-            _desktopDraftStarts[draftId] = new(draftId, connection, profile, admissionRevision, ticket, now.AddMinutes(2));
-            return ticket;
+            var ticket = new DesktopDraftTicket(Guid.NewGuid().ToString("N"), now.AddMinutes(2));
+            _desktopDraftStarts[draftId] = new(draftId, connection, profile, admissionRevision, ticket, previousTicket);
+            return ticket.Value;
         }
     }
 
@@ -75,15 +79,23 @@ public sealed partial class CodexAppServerMultiplexer
                 marker["ticket"] is not JsonValue token || !token.TryGetValue<string>(out var ticket) || ticket.Length != 32)
                 throw RejectDraftStart(DesktopDraftRejection.MarkerMalformed);
             if (!_desktopDraftStarts.TryGetValue(draftId, out var issued) || issued.Claimed ||
-                issued.Connection != desktop || issued.Ticket != ticket)
+                issued.Connection != desktop)
                 throw RejectDraftStart(DesktopDraftRejection.GrantMismatch);
-            if (!IsCurrentDesktopDraftStart(issued))
+
+            var selected = issued.Ticket;
+            if (selected.Value != ticket)
+            {
+                if (issued.PreviousTicket is not { } previous || previous.Value != ticket)
+                    throw RejectDraftStart(DesktopDraftRejection.GrantMismatch);
+                selected = previous;
+            }
+            var claimed = issued with { Ticket = selected, PreviousTicket = null, Claimed = true };
+            if (!IsCurrentDesktopDraftStart(claimed))
                 throw RejectDraftStart(DesktopDraftRejection.GrantStale);
 
             // This marker belongs to the Desktop transport, not the worker or its configuration.
             config!.Remove(DesktopDraftStartField);
             if (config.Count == 0) request.Remove("config");
-            var claimed = issued with { Claimed = true };
             _desktopDraftStarts[draftId] = claimed;
             return claimed;
         }
@@ -101,7 +113,7 @@ public sealed partial class CodexAppServerMultiplexer
         new($"{UnverifiedDraftStart} (draft.{reason})");
 
     private bool IsCurrentDesktopDraftStart(DesktopDraftStart issued) =>
-        issued.AdmissionRevision == _membershipRevision && issued.Expires > DateTimeOffset.UtcNow &&
+        issued.AdmissionRevision == _membershipRevision && issued.Ticket.Expires > _draftTimeProvider.GetUtcNow() &&
         _enabledProfiles.Contains(issued.Profile) && OwnsDesktopConnection(issued.Connection);
 
     private bool OwnsDesktopConnection(Guid connection) =>
@@ -110,6 +122,8 @@ public sealed partial class CodexAppServerMultiplexer
     internal static bool IsDesktopDraftId(string? id) => id is { Length: 36 } && Guid.TryParseExact(id, "D", out var guid) &&
         guid != Guid.Empty && string.Equals(id, guid.ToString("D"), StringComparison.Ordinal);
 
+    private readonly record struct DesktopDraftTicket(string Value, DateTimeOffset Expires);
+
     private sealed record DesktopDraftStart(string DraftId, Guid Connection, Guid Profile, long AdmissionRevision,
-        string Ticket, DateTimeOffset Expires, bool Claimed = false);
+        DesktopDraftTicket Ticket, DesktopDraftTicket? PreviousTicket, bool Claimed = false);
 }

@@ -47,6 +47,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     private readonly Func<CodexMultiplexerProfile, CodexProfileRevision, string, CancellationToken,
         Task<ICodexMultiplexerProcess>> _startProcess;
     private readonly Func<CodexThreadWriterIdentity, bool> _hasReplacementWriterExited;
+    private readonly TimeProvider _draftTimeProvider;
     private readonly ConcurrentDictionary<Guid, ProfileEntry> _profiles;
     private readonly SemaphoreSlim _capacity;
     private readonly SemaphoreSlim _admissions = new(96, 96);
@@ -101,7 +102,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         IEnumerable<CodexMultiplexerRegistration> profiles, Guid? defaultProfileId, string project, string privateDirectory,
         Func<CodexMultiplexerProfile, CodexProfileRevision, string, CancellationToken, Task<ICodexMultiplexerProcess>> startProcess,
         int workerCapacity, Func<CodexThreadWriterIdentity, bool>? hasReplacementWriterExited = null,
-        Func<string, CancellationToken, Task<ICodexMultiplexerProcess>>? startWorkspaceReader = null)
+        Func<string, CancellationToken, Task<ICodexMultiplexerProcess>>? startWorkspaceReader = null,
+        TimeProvider? draftTimeProvider = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(workerCapacity, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(workerCapacity, 32);
@@ -114,6 +116,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         _privateDirectory = Path.GetFullPath(privateDirectory);
         _startProcess = startProcess;
         _hasReplacementWriterExited = hasReplacementWriterExited ?? CodexProcessLifecycle.HasNativeWriterExited;
+        _draftTimeProvider = draftTimeProvider ?? TimeProvider.System;
         _startWorkspaceReader = startWorkspaceReader;
         _capacity = new(workerCapacity, workerCapacity);
         var index = IndexRegistrations(profiles);

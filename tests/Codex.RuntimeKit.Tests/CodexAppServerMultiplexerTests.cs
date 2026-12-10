@@ -258,10 +258,49 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Equal(2, fixture.Threads.Count);
     }
 
+    [Theory]
+    [InlineData(105, true)]
+    [InlineData(120, false)]
+    public async Task DesktopDraftRenewalPreservesItsInFlightTicket(int sendAtSeconds, bool firstTicketIsCurrent)
+    {
+        var clock = new DraftClock();
+        await using var fixture = new Fixture(draftTimeProvider: clock);
+        var router = fixture.Router;
+        router.RequireDesktopDraftStarts();
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var connection = Assert.IsType<Guid>(router.GetDesktopStatus().ConnectionId);
+        var revision = router.ReadAdmission().Revision;
+        var draft = Guid.NewGuid().ToString("D");
+        router.SetDesktopComposer(connection, revision, null, fixture.B, draft);
+        var firstTicket = Assert.IsType<string>(router.IssueDesktopDraftStart(connection, revision, draft, fixture.B));
+
+        clock.Advance(TimeSpan.FromSeconds(95));
+        var renewedTicket = Assert.IsType<string>(router.IssueDesktopDraftStart(connection, revision, draft, fixture.B));
+        Assert.NotEqual(firstTicket, renewedTicket);
+        clock.Advance(TimeSpan.FromSeconds(sendAtSeconds - 95));
+
+        if (!firstTicketIsCurrent)
+        {
+            var expired = await desktop.CallFrameAsync("thread/start", DraftParameters(draft, firstTicket));
+            Assert.EndsWith("(draft.GrantStale)", ReadString(Property(expired, "error"), "message"));
+            Assert.Empty(fixture.Threads);
+        }
+
+        var activeTicket = firstTicketIsCurrent ? firstTicket : renewedTicket;
+        var response = await desktop.CallFrameAsync("thread/start", DraftParameters(draft, activeTicket));
+        Assert.False(response.TryGetProperty("error", out var error), ReadString(error, "message"));
+        var thread = Assert.IsType<Guid>(ReadThreadId(Property(response, "result")));
+        Assert.Equal(fixture.B, router.FindThreadOwner(thread)?.ProfileId);
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, firstTicket)));
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, renewedTicket)));
+        Assert.Single(fixture.Processes[fixture.B].ThreadStarts);
+    }
+
     [Fact]
     public async Task DesktopStartRejectsOldSelectionAfterRepinDefaultOrMembershipChange()
     {
-        await using var fixture = new Fixture();
+        var clock = new DraftClock();
+        await using var fixture = new Fixture(draftTimeProvider: clock);
         fixture.Router.RequireDesktopDraftStarts();
         await using var desktop = await fixture.OpenDesktopAsync();
         var connection = Assert.IsType<Guid>(fixture.Router.GetDesktopStatus().ConnectionId);
@@ -269,8 +308,12 @@ public sealed class CodexAppServerMultiplexerTests
         var draft = Guid.NewGuid().ToString("D");
         fixture.Router.SetDesktopComposer(connection, revision, null, fixture.B, draft);
         var old = Assert.IsType<string>(fixture.Router.IssueDesktopDraftStart(connection, revision, draft, fixture.B));
+        clock.Advance(TimeSpan.FromSeconds(95));
+        var renewed = Assert.IsType<string>(fixture.Router.IssueDesktopDraftStart(connection, revision, draft, fixture.B));
+        Assert.NotEqual(old, renewed);
         fixture.Router.SetDesktopComposer(connection, revision, null, null, draft);
         Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, old)));
+        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, renewed)));
         old = Assert.IsType<string>(fixture.Router.IssueDesktopDraftStart(connection, revision, draft, null));
         fixture.Router.SetDefaultProfile(fixture.B, revision, null);
         Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(draft, old)));
@@ -1000,6 +1043,15 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Equal(JsonValueKind.Null, second.GetProperty("nextCursor").ValueKind);
     }
 
+    private sealed class DraftClock : TimeProvider
+    {
+        private DateTimeOffset _now = DateTimeOffset.UnixEpoch;
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan elapsed) => _now += elapsed;
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly TemporaryDirectory _directory = new();
@@ -1018,7 +1070,8 @@ public sealed class CodexAppServerMultiplexerTests
         private Task? _front;
 
         public Fixture(int extraProfiles = 0, bool allEnabled = true, bool withDefaults = false, bool officialProfiles = false,
-            bool apiUsage = false, Func<string, JsonElement, object>? workspaceConfigRpc = null)
+            bool apiUsage = false, Func<string, JsonElement, object>? workspaceConfigRpc = null,
+            TimeProvider? draftTimeProvider = null)
         {
             var profileRoot = Path.Combine(_directory.Path, "profiles");
             var catalogRoot = Path.Combine(_directory.Path, "catalogs");
@@ -1079,7 +1132,8 @@ public sealed class CodexAppServerMultiplexerTests
                     id => new NativeFixture(id, Threads, withDefaults), (id, current) =>
                         current.HasExited ? new(id, Threads, withDefaults) : current)), workerCapacity: 2,
                 startWorkspaceReader: workspaceConfigRpc is null ? null : (_, _) =>
-                    Task.FromResult<ICodexMultiplexerProcess>(new NativeFixture(Guid.Empty, Threads, false, workspaceConfigRpc)));
+                    Task.FromResult<ICodexMultiplexerProcess>(new NativeFixture(Guid.Empty, Threads, false, workspaceConfigRpc)),
+                draftTimeProvider: draftTimeProvider);
         }
 
         public async Task<DesktopFixture> OpenDesktopAsync(SendBarrier? barrier = null)
