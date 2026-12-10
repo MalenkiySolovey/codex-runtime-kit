@@ -175,7 +175,9 @@ public sealed class CodexDesktopLifecycleTests
             "OpenAI.Codex", "OpenAI.Codex_2p2nqsd0c76g0", "synthetic", "synthetic", "ChatGPT.exe", version);
 
         Assert.Equal(archive, CodexManagedDesktopRecipe.RendererArchiveName(version));
-        Assert.Equal(runtimeEntry, CodexManagedDesktopRecipe.For(version)?.ManagedProfilesRuntimeEntry);
+        var recipe = CodexManagedDesktopRecipe.For(version);
+        Assert.Equal(runtimeEntry, recipe?.ManagedProfilesRuntimeEntry);
+        Assert.Equal(build == "26.1201.5006.0", recipe?.HasComposerFeatureConfig == true);
         Assert.Equal(OperatingSystem.IsWindows() && runtimeEntry is not null, CodexManagedDesktopBackend.Supports(installation));
     }
 

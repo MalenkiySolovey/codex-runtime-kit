@@ -13,7 +13,8 @@ public enum CodexDesktopCompatibilityState
 }
 
 internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string CliSha256, string AppArchiveSha256,
-    string ManagedProfilesRuntimeEntry, string? WebviewArchiveSha256 = null, bool HasBrowserToolConfig = false)
+    string ManagedProfilesRuntimeEntry, string? WebviewArchiveSha256 = null, bool HasBrowserToolConfig = false,
+    bool HasComposerFeatureConfig = false)
 {
     private static readonly Version Baseline = new(26, 1120, 6357, 0);
     private static readonly Version PreviousSplitRenderer = new(26, 1123, 12889, 0);
@@ -29,7 +30,8 @@ internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string 
     private static readonly CodexManagedDesktopRecipe DecemberStoreRecipe = new(
         "0.174.0-alpha.17", "C1EF067DED4F73A84D01BEF762949B2003E0D69A12D08397B362B343C199D20A",
         "3637CF86F724B539BA16B15E633E7F509426EAEF9924A9AFAE46060A4CD48094", "/assets/348410.814aad19a5.js",
-        "8B134F495F406732C14870888991317C06739DF93534D17987A3DC7B5521901F", HasBrowserToolConfig: true);
+        "8B134F495F406732C14870888991317C06739DF93534D17987A3DC7B5521901F", HasBrowserToolConfig: true,
+        HasComposerFeatureConfig: true);
 
     internal static CodexManagedDesktopRecipe? For(Version? desktopVersion)
     {

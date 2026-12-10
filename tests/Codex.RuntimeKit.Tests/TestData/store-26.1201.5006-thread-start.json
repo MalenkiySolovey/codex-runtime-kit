@@ -1,0 +1,200 @@
+{
+  "id": 1,
+  "method": "thread/start",
+  "params": {
+    "cwd": "$FIXTURE_WORKSPACE",
+    "model": "stage7-test-a",
+    "modelProvider": null,
+    "serviceTier": null,
+    "config": {
+      "features.apps_mcp_path_override": true,
+      "features.unified_image_budget": true,
+      "features.code_mode_tool_description_first": true,
+      "features.mcp_oauth_refresh_coordination": true,
+      "features.untrusted_as_tool_output": false,
+      "features.incremental_exec_tools": false,
+      "features.incremental_tools_legacy": true,
+      "features.image_resize_notice": true,
+      "features.unified_exec": true,
+      "features.code_mode_buffered_exec": true,
+      "features.code_mode_interrupt": true,
+      "features.instant_interrupt": true,
+      "features.collaboration_modes": true,
+      "features.request_rule": true,
+      "features.image_generation": true,
+      "features.item_ids": true,
+      "features.image_detail_original": true,
+      "features.workspace_dependencies": true,
+      "features.guardian_approval": true,
+      "features.guardian_reuse_parent_compaction": true,
+      "features.skill_catalog_deltas": true,
+      "features.output_token_replay": true,
+      "features.deferred_tool_world_state": true,
+      "features.concurrent_reasoning_summaries": true,
+      "features.write_stdin_approval": true,
+      "features.enable_mcp_apps": true,
+      "features.recommended_plugins": true,
+      "features.async_compaction": {
+        "enabled": false,
+        "model_async_compact_threshold_percent": 65
+      },
+      "features.guardianv2_decisions_comparison": false,
+      "features.guardianv2": {
+        "enabled": true,
+        "sync_elastic_sections": {
+          "trusted_tools": {
+            "min_total_section_tokens": 2000,
+            "max_section_entry_tokens": 2000
+          },
+          "node_repl_evidence": {
+            "max_total_section_tokens": 12000,
+            "max_section_entry_tokens": 6000,
+            "min_total_section_tokens": 12000
+          },
+          "permission_context": {
+            "min_total_section_tokens": 2000,
+            "max_section_entry_tokens": 2000
+          },
+          "trusted_skills": {
+            "min_total_section_tokens": 2000,
+            "max_section_entry_tokens": 2000
+          },
+          "root_conversation_messages": {
+            "max_section_entry_tokens": 1000,
+            "max_total_section_tokens": 16000,
+            "min_total_section_tokens": 16000
+          },
+          "transcript_tools": {
+            "max_section_entry_tokens": 1000,
+            "max_total_section_tokens": 10000,
+            "min_total_section_tokens": 10000
+          },
+          "previous_reviews": {
+            "min_total_section_tokens": 8000,
+            "max_section_entry_tokens": 8000
+          },
+          "sender_user_messages": {
+            "min_total_section_tokens": 8000,
+            "max_section_entry_tokens": 8000
+          },
+          "retained_user_instructions": {
+            "min_total_section_tokens": 16000,
+            "max_section_entry_tokens": 900
+          },
+          "transcript_images": {
+            "min_total_section_tokens": 20000,
+            "max_section_entry_tokens": 9000
+          },
+          "trusted_user_answers": {
+            "min_total_section_tokens": 8000,
+            "max_section_entry_tokens": 8000
+          },
+          "transcript_messages": {
+            "max_total_section_tokens": 20000,
+            "max_section_entry_tokens": 5000,
+            "min_total_section_tokens": 20000
+          },
+          "planned_action": {
+            "min_total_section_tokens": 4000,
+            "max_section_entry_tokens": 4000
+          }
+        },
+        "sync_elastic_budgeting": true
+      },
+      "features.realtime_conversation": true,
+      "features.compaction_image_budget": true,
+      "apps.connector_openai_olympic.default_tools_approval_mode": "$SYNTHETIC_STRING",
+      "apps.connector_openai_olympic.approvals_reviewer": "user",
+      "mcp_servers.node_repl": {
+        "args": [],
+        "command": "$SYNTHETIC_STRING",
+        "env": {
+          "SYNTHETIC_ENTRY": "$SYNTHETIC_STRING"
+        },
+        "env_vars": [
+          "$SYNTHETIC_STRING"
+        ],
+        "startup_timeout_sec": 120
+      },
+      "mcp_servers.cua_repl": {
+        "command": "$SYNTHETIC_STRING",
+        "enabled": false
+      },
+      "mcp_servers.artifact_session": {
+        "args": [],
+        "command": "$SYNTHETIC_STRING",
+        "env": {
+          "SYNTHETIC_ENTRY": "$SYNTHETIC_STRING"
+        },
+        "env_vars": [
+          "$SYNTHETIC_STRING"
+        ],
+        "startup_timeout_sec": 120
+      },
+      "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled_tools": [
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING",
+        "$SYNTHETIC_STRING"
+      ],
+      "features.request_permissions_tool": true,
+      "model_reasoning_effort": "medium",
+      "apps.connector_openai_pages.tools": {
+        "chatgpt_space.create_presentation": {
+          "enabled": false
+        },
+        "chatgpt_space.create_spreadsheet": {
+          "enabled": false
+        },
+        "chatgpt_space.create_canvas": {
+          "enabled": false
+        },
+        "chatgpt_space.execute_artifact_code": {
+          "enabled": false
+        },
+        "chatgpt_space.inspect_artifact": {
+          "enabled": false
+        }
+      }
+    },
+    "personality": "friendly",
+    "ephemeral": null,
+    "baseInstructions": null,
+    "threadSource": "user",
+    "mockExperimentalField": null,
+    "experimentalRawEvents": false,
+    "dynamicTools": [],
+    "developerInstructions": "$SYNTHETIC_STRING",
+    "historyMode": "paginated",
+    "runtimeWorkspaceRoots": [
+      "$FIXTURE_WORKSPACE"
+    ]
+  }
+}

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Desktop.Lifecycle;
 using Codex.RuntimeKit.Lifecycle;
@@ -200,6 +201,101 @@ public sealed class CodexDesktopThreadScopeTests
         Assert.False(current.TryAdmit(Request(3, "thread/start", new { config = overrides })));
         overrides.Remove("mcp_servers.node_repl.command");
         Assert.False(current.TryAdmit(Request(4, "thread/start", new { modelProvider = "foreign-provider", config = overrides })));
+    }
+
+    [Fact]
+    public void DecemberComposerConfigurationReplaysInOnePass()
+    {
+        using var directory = new TemporaryDirectory();
+        using var scope = new CodexDesktopThreadScope(new(new(directory.Path)), Revision(Guid.NewGuid()),
+            "stage7_fixture_a", "stage7-test-a", Guid.NewGuid(), multiplexed: true, hasBrowserToolConfig: true,
+            hasComposerFeatureConfig: true);
+        var fixture = Path.Combine(AppContext.BaseDirectory, "TestData", "store-26.1201.5006-thread-start.json");
+        var parameters = JsonNode.Parse(File.ReadAllText(fixture))!["params"]!.AsObject();
+        parameters["cwd"] = directory.Path;
+        parameters["runtimeWorkspaceRoots"] = new JsonArray(JsonValue.Create(directory.Path));
+        var configuration = parameters["config"]!.AsObject();
+        var request = Request(1, "thread/start", parameters);
+        var full = scope.CheckAdmission(request);
+        var baseline = (JsonObject)parameters.DeepClone();
+        baseline["config"] = new JsonObject();
+        Assert.True(scope.TryAdmit(Request(2, "thread/start", baseline)));
+
+        var rejected = new List<string>();
+        var id = 2;
+        foreach (var (name, value) in configuration)
+        {
+            baseline["config"] = new JsonObject { [name] = value?.DeepClone() };
+            var admission = scope.CheckAdmission(Request(++id, "thread/start", baseline));
+            if (admission != CodexDesktopThreadScope.Admission.Accepted)
+                rejected.Add($"{name}={admission}");
+        }
+
+        Assert.True(full == CodexDesktopThreadScope.Admission.Accepted && rejected.Count == 0,
+            $"Full request: {full}{Environment.NewLine}{string.Join(Environment.NewLine, rejected)}");
+
+        using var native = JsonDocument.Parse(scope.PrepareNativeRequest(request, JsonSerializer.SerializeToUtf8Bytes(request)));
+        var nativeParameters = native.RootElement.GetProperty("params");
+        var forwarded = nativeParameters.GetProperty("config");
+        Assert.Equal("medium", forwarded.GetProperty("model_reasoning_effort").GetString());
+        Assert.True(forwarded.GetProperty("features.collaboration_modes").GetBoolean());
+        Assert.Equal(65, forwarded.GetProperty("features.async_compaction").GetProperty("model_async_compact_threshold_percent").GetInt32());
+        Assert.Equal("paginated", nativeParameters.GetProperty("historyMode").GetString());
+        Assert.Equal(directory.Path, nativeParameters.GetProperty("runtimeWorkspaceRoots")[0].GetString());
+        Assert.All(new[]
+        {
+            "mcp_servers.node_repl", "mcp_servers.cua_repl", "mcp_servers.artifact_session",
+            "apps.connector_openai_pages.tools", "apps.connector_openai_olympic.approvals_reviewer",
+            "features.guardianv2", "features.request_rule", "features.write_stdin_approval",
+            "features.mcp_oauth_refresh_coordination", "features.untrusted_as_tool_output",
+        }, name => Assert.False(forwarded.TryGetProperty(name, out _), name));
+    }
+
+    [Theory]
+    [InlineData("features", "{\"guardianv2\":{\"enabled\":false}}")]
+    [InlineData("features.unknown", "true")]
+    [InlineData("features.collaboration_modes", "{\"allowed\":true}")]
+    [InlineData("features.async_compaction", "{\"enabled\":true,\"model_async_compact_threshold_percent\":0}")]
+    [InlineData("features.async_compaction", "{\"extra\":{\"model_provider\":\"foreign\"}}")]
+    [InlineData("features.guardianv2.enabled", "false")]
+    [InlineData("features.guardianv2", "\"off\"")]
+    [InlineData("model_provider", "\"foreign\"")]
+    [InlineData("model_providers.profile.base_url", "\"https://example.invalid\"")]
+    [InlineData("approval_policy", "\"never\"")]
+    [InlineData("sandbox_mode", "\"danger-full-access\"")]
+    [InlineData("shell_environment_policy.set", "{\"UNOWNED\":\"fixture\"}")]
+    [InlineData("mcp_servers.artifact_session.command", "\"foreign-command\"")]
+    [InlineData("mcp_servers.artifact_session", "\"foreign-command\"")]
+    [InlineData("mcp_servers.other", "{\"command\":\"foreign-command\"}")]
+    public void DecemberComposerConfigDoesNotExpandProfileOverrides(string name, string json)
+    {
+        using var directory = new TemporaryDirectory();
+        using var scope = new CodexDesktopThreadScope(new(new(directory.Path)), Revision(Guid.NewGuid()),
+            "stage7_fixture_a", "stage7-test-a", Guid.NewGuid(), multiplexed: true, hasBrowserToolConfig: true,
+            hasComposerFeatureConfig: true);
+        var config = new JsonObject { [name] = JsonNode.Parse(json) };
+        Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride,
+            scope.CheckAdmission(Request(1, "thread/start", new { model = "stage7-test-a", config })));
+    }
+
+    [Fact]
+    public void ComposerFeaturesAreScopedToTheQualifiedDesktopAndThreadPreparation()
+    {
+        using var directory = new TemporaryDirectory();
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        var revision = Revision(Guid.NewGuid());
+        using var current = new CodexDesktopThreadScope(bindings, revision, "openai", null, Guid.NewGuid(),
+            hasBrowserToolConfig: true, hasComposerFeatureConfig: true);
+        using var previous = new CodexDesktopThreadScope(bindings, revision, "openai", null, Guid.NewGuid(),
+            hasBrowserToolConfig: true);
+        var config = new Dictionary<string, bool> { ["features.collaboration_modes"] = true };
+        var start = Request(1, "thread/start", new { config });
+        Assert.False(previous.TryAdmit(start));
+        Assert.True(current.TryAdmit(start));
+        var threadId = Guid.NewGuid();
+        bindings.BindNativeThread(threadId, revision);
+        Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride,
+            current.CheckAdmission(Request(2, "turn/start", new { threadId, config })));
     }
 
     [Fact]

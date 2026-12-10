@@ -8,7 +8,8 @@ namespace Codex.RuntimeKit.Desktop.Lifecycle;
 
 /// <summary>Admits one profile's native threads on an owned Desktop connection.</summary>
 internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, CodexProfileRevision revision,
-    string providerId, string? defaultModel, Guid workerId, bool multiplexed = false, bool hasBrowserToolConfig = false) : IDisposable
+    string providerId, string? defaultModel, Guid workerId, bool multiplexed = false, bool hasBrowserToolConfig = false,
+    bool hasComposerFeatureConfig = false) : IDisposable
 {
     internal enum Admission
     {
@@ -131,8 +132,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             return payload;
         }
 
-        var hasToolOverrides = parameters.TryGetProperty("config", out var config) && config.ValueKind == JsonValueKind.Object &&
-            config.EnumerateObject().Any(IsDesktopToolOverride);
+        var hasPolicyOverrides = parameters.TryGetProperty("config", out var config) && config.ValueKind == JsonValueKind.Object &&
+            config.EnumerateObject().Any(IsDesktopPolicyOverride);
         var removeLegacyPath = method.ValueEquals("thread/resume") && parameters.TryGetProperty("path", out var path) &&
             path.ValueKind != JsonValueKind.Null;
         // Native resume otherwise restores a model saved in the rollout before the profile revision changed.
@@ -141,19 +142,19 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         var previous = useResumeDefault && ReadId(parameters, "threadId") is { } thread ? GetSelection(thread) : default;
         var model = useResumeDefault ? previous.Model ?? defaultModel : null;
         var effort = ReadString(config, ConfiguredEffort) is null ? previous.Effort : null;
-        if (!hasToolOverrides && !removeLegacyPath && model is null && effort is null) return payload;
+        if (!hasPolicyOverrides && !removeLegacyPath && model is null && effort is null) return payload;
 
         var request = JsonNode.Parse(payload.Span)!;
         var nativeParameters = request["params"]!.AsObject();
         if (model is not null) nativeParameters["model"] = model;
         if (removeLegacyPath) nativeParameters.Remove("path");
-        if (hasToolOverrides)
+        if (hasPolicyOverrides)
         {
-            // The Desktop's offered tools do not change the managed workspace's plugin or MCP policy.
+            // Tool commands, environment and approval policy come from the worker's own configuration.
             var nativeConfig = nativeParameters["config"]!.AsObject();
             foreach (var property in config.EnumerateObject())
             {
-                if (IsDesktopToolOverride(property)) nativeConfig.Remove(property.Name);
+                if (IsDesktopPolicyOverride(property)) nativeConfig.Remove(property.Name);
             }
         }
         if (effort is not null)
@@ -312,11 +313,44 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
 
     private static bool IsThreadPreparation(string? method) => method is "thread/start" or "thread/resume" or "thread/fork";
 
-    private bool IsDesktopToolOverride(JsonProperty property) => property.Name is
+    private bool IsDesktopPolicyOverride(JsonProperty property) => property.Name is
         "apps.connector_openai_olympic.default_tools_approval_mode" or "apps.connector_openai_olympic.approvals_reviewer" or
         "mcp_servers.cua_repl" or "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled_tools" or
         "apps.connector_openai_pages.tools" or "features.request_permissions_tool" ||
-        hasBrowserToolConfig && property is { Name: "mcp_servers.node_repl", Value.ValueKind: JsonValueKind.Object };
+        hasBrowserToolConfig && property is { Name: "mcp_servers.node_repl", Value.ValueKind: JsonValueKind.Object } ||
+        hasComposerFeatureConfig && (property switch
+        {
+            { Name: "mcp_servers.artifact_session", Value.ValueKind: JsonValueKind.Object } => true,
+            { Name: "features.guardianv2", Value.ValueKind: JsonValueKind.Object or JsonValueKind.True or JsonValueKind.False } => true,
+            { Value.ValueKind: JsonValueKind.True or JsonValueKind.False } => property.Name is
+                "features.apps_mcp_path_override" or "features.enable_mcp_apps" or "features.mcp_oauth_refresh_coordination" or
+                "features.guardian_approval" or "features.guardian_reuse_parent_compaction" or "features.guardianv2_decisions_comparison" or
+                "features.request_rule" or "features.untrusted_as_tool_output" or "features.write_stdin_approval",
+            _ => false,
+        });
+
+    // The pinned Desktop sends these flags even when the composer uses the profile defaults.
+    // They describe native model and protocol behavior and do not supply a route, command or permission grant.
+    private bool IsNativeComposerFeature(JsonProperty property) => hasComposerFeatureConfig && (property switch
+    {
+        { Name: "features.async_compaction", Value.ValueKind: JsonValueKind.Object } =>
+            property.Value.EnumerateObject().All(entry => entry switch
+            {
+                { Name: "enabled", Value.ValueKind: JsonValueKind.True or JsonValueKind.False } => true,
+                { Name: "model_async_compact_threshold_percent", Value.ValueKind: JsonValueKind.Number } =>
+                    entry.Value.TryGetInt32(out var percent) && percent is >= 1 and <= 100,
+                _ => false,
+            }),
+        { Value.ValueKind: JsonValueKind.True or JsonValueKind.False } => property.Name is
+            "features.code_mode_buffered_exec" or "features.code_mode_interrupt" or "features.code_mode_tool_description_first" or
+            "features.collaboration_modes" or "features.compaction_image_budget" or "features.concurrent_reasoning_summaries" or
+            "features.deferred_tool_world_state" or "features.image_detail_original" or "features.image_generation" or
+            "features.image_resize_notice" or "features.incremental_exec_tools" or "features.incremental_tools_legacy" or
+            "features.instant_interrupt" or "features.item_ids" or "features.output_token_replay" or
+            "features.realtime_conversation" or "features.recommended_plugins" or "features.skill_catalog_deltas" or
+            "features.unified_exec" or "features.unified_image_budget" or "features.workspace_dependencies",
+        _ => false,
+    });
 
     private Admission CheckBoundRoute(string method, JsonElement parameters, Guid? thread, ref ModelSelection selection)
     {
@@ -333,7 +367,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         foreach (var property in config.EnumerateObject())
         {
             if (!IsThreadPreparation(method)) return Admission.ConfigurationOverride;
-            if (IsDesktopToolOverride(property)) continue;
+            if (IsDesktopPolicyOverride(property) || IsNativeComposerFeature(property)) continue;
             // The Store host sends this opt-out when it cannot read the connector's approval configuration.
             if (hasBrowserToolConfig && property is { Name: "apps.connector_openai_olympic.enabled", Value.ValueKind: JsonValueKind.False })
                 continue;
