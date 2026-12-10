@@ -439,7 +439,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             if (CodexProfileRevisionStore.Hash(catalog) != revision.CatalogHash) return Admission.CatalogChanged;
             try
             {
-                CodexModelCatalog.ValidateSelection(catalog, new(model ?? previous.Model ?? defaultModel, effort, null, null));
+                CodexModelCatalog.ValidateSelection(catalog, new(model ?? previous.Model ?? defaultModel, effort, null, null),
+                    allowImplicitNoReasoning: hasComposerFeatureConfig);
                 return Admission.Accepted;
             }
             catch (InvalidDataException)

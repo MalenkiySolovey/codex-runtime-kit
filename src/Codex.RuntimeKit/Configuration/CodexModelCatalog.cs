@@ -63,7 +63,10 @@ public static class CodexModelCatalog
             : JsonSerializer.Serialize(new { models }, JsonOptions);
     }
 
-    public static void ValidateSelection(ReadOnlyMemory<byte> catalog, CodexProfileModelSettings settings)
+    public static void ValidateSelection(ReadOnlyMemory<byte> catalog, CodexProfileModelSettings settings) =>
+        ValidateSelection(catalog, settings, allowImplicitNoReasoning: false);
+
+    internal static void ValidateSelection(ReadOnlyMemory<byte> catalog, CodexProfileModelSettings settings, bool allowImplicitNoReasoning)
     {
         ArgumentNullException.ThrowIfNull(settings);
         try
@@ -79,10 +82,16 @@ public static class CodexModelCatalog
             }
 
             var selected = matches[0];
-            if (settings.ReasoningEffort is { } requested && !selected.GetProperty("supported_reasoning_levels")
-                    .EnumerateArray().Any(preset => ReadEffort(preset).ValueEquals(requested)))
+            if (settings.ReasoningEffort is { } requested)
             {
-                throw new InvalidDataException("The selected API model does not support the requested reasoning effort.");
+                var levels = selected.GetProperty("supported_reasoning_levels");
+                // The qualified native model/list returns "none" for a model with no declared reasoning levels or default.
+                var nativeDefault = allowImplicitNoReasoning && requested == "none" && levels.GetArrayLength() == 0 &&
+                    (!selected.TryGetProperty("default_reasoning_level", out var fallback) || fallback.ValueKind == JsonValueKind.Null);
+                if (!nativeDefault && !levels.EnumerateArray().Any(preset => ReadEffort(preset).ValueEquals(requested)))
+                {
+                    throw new InvalidDataException("The selected API model does not support the requested reasoning effort.");
+                }
             }
 
             if (settings.ContextWindow is { } context && selected.TryGetProperty("max_context_window", out var limit) &&

@@ -299,6 +299,71 @@ public sealed class CodexDesktopThreadScopeTests
     }
 
     [Fact]
+    public void QualifiedComposerAcceptsTheImplicitNoReasoningDefaultOfACatalogWithoutEfforts()
+    {
+        using var directory = new TemporaryDirectory();
+        var catalog = Path.Combine(directory.Path, "models.json");
+        var format = CodexModelCatalogFormat.OpenReasoningModelInfo;
+        var item = CodexModelCatalog.BuildEntry(new("stage7-test-a", "Stage 7 A", []), format);
+        var bytes = System.Text.Encoding.UTF8.GetBytes(CodexModelCatalog.Serialize([item], format));
+        File.WriteAllBytes(catalog, bytes);
+        var revision = Revision(Guid.NewGuid()) with { CatalogPath = catalog, CatalogHash = CodexProfileRevisionStore.Hash(bytes) };
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        using var current = new CodexDesktopThreadScope(bindings, revision, "stage7_fixture_a", "stage7-test-a", Guid.NewGuid(),
+            multiplexed: true, hasBrowserToolConfig: true, hasComposerFeatureConfig: true);
+        using var previous = new CodexDesktopThreadScope(bindings, revision, "stage7_fixture_a", "stage7-test-a", Guid.NewGuid(),
+            multiplexed: true, hasBrowserToolConfig: true);
+        var fixture = Path.Combine(AppContext.BaseDirectory, "TestData", "store-26.1201.5006-thread-start.json");
+        var parameters = JsonNode.Parse(File.ReadAllText(fixture))!["params"]!.AsObject();
+        var config = parameters["config"]!.AsObject();
+        config["apps.connector_openai_olympic.enabled"] = false;
+        config["model_reasoning_effort"] = "none";
+        var start = Request(1, "thread/start", parameters);
+
+        Assert.Equal(CodexDesktopThreadScope.Admission.Accepted, current.CheckAdmission(start));
+        Assert.Equal(CodexDesktopThreadScope.Admission.ModelOrEffortUnavailable, previous.CheckAdmission(Request(1, "thread/start",
+            new { model = "stage7-test-a", config = new JsonObject { ["model_reasoning_effort"] = "none" } })));
+        using var native = JsonDocument.Parse(current.PrepareNativeRequest(start, JsonSerializer.SerializeToUtf8Bytes(start)));
+        Assert.Equal("none", native.RootElement.GetProperty("params").GetProperty("config").GetProperty("model_reasoning_effort").GetString());
+
+        var threadId = Guid.NewGuid();
+        bindings.BindNativeThread(threadId, revision);
+        Assert.Equal(CodexDesktopThreadScope.Admission.Accepted, current.CheckAdmission(Request(2, "turn/start", new
+        {
+            threadId,
+            collaborationMode = new
+            {
+                mode = "default",
+                settings = new { model = "stage7-test-a", reasoning_effort = "none" },
+            },
+        })));
+        config["model_reasoning_effort"] = "medium";
+        Assert.Equal(CodexDesktopThreadScope.Admission.ModelOrEffortUnavailable,
+            current.CheckAdmission(Request(3, "thread/start", parameters)));
+        config["model_reasoning_effort"] = "none";
+        parameters["model"] = "stage7-test-b";
+        Assert.Equal(CodexDesktopThreadScope.Admission.ModelOrEffortUnavailable,
+            current.CheckAdmission(Request(4, "thread/start", parameters)));
+    }
+
+    [Fact]
+    public void QualifiedComposerDoesNotTreatNoneAsAnAdvertisedEffortOfOtherModels()
+    {
+        using var directory = new TemporaryDirectory();
+        var catalog = Path.Combine(directory.Path, "models.json");
+        var format = CodexModelCatalogFormat.OpenReasoningModelInfo;
+        var item = CodexModelCatalog.BuildEntry(new("stage7-test-a", "Stage 7 A", ["medium"], "medium"), format);
+        var bytes = System.Text.Encoding.UTF8.GetBytes(CodexModelCatalog.Serialize([item], format));
+        File.WriteAllBytes(catalog, bytes);
+        var revision = Revision(Guid.NewGuid()) with { CatalogPath = catalog, CatalogHash = CodexProfileRevisionStore.Hash(bytes) };
+        using var scope = new CodexDesktopThreadScope(new(new(directory.Path)), revision, "stage7_fixture_a", "stage7-test-a",
+            Guid.NewGuid(), multiplexed: true, hasBrowserToolConfig: true, hasComposerFeatureConfig: true);
+        var config = new JsonObject { ["model_reasoning_effort"] = "none" };
+        Assert.Equal(CodexDesktopThreadScope.Admission.ModelOrEffortUnavailable,
+            scope.CheckAdmission(Request(1, "thread/start", new { model = "stage7-test-a", config })));
+    }
+
+    [Fact]
     public void StockResumeMayEchoOnlyItsOwnNativeRolloutAndCannotReplaceHistory()
     {
         using var directory = new TemporaryDirectory();
