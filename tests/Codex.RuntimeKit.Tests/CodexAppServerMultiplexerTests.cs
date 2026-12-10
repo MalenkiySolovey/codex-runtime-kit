@@ -232,8 +232,14 @@ public sealed class CodexAppServerMultiplexerTests
         fixture.Router.SetDesktopComposer(connection, revision, null, null, following);
         var secondGrant = Assert.IsType<string>(fixture.Router.IssueDesktopDraftStart(connection, revision, following, null));
 
-        Assert.Null(await desktop.TryCallAsync("thread/start", new { }));
-        Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(following, firstGrant)));
+        var noMarker = Property(await desktop.CallFrameAsync("thread/start", new { }), "error");
+        Assert.Equal(-32600, Property(noMarker, "code").GetInt32());
+        Assert.EndsWith("(draft.MarkerMissing)", ReadString(noMarker, "message"));
+        var mismatched = Property(await desktop.CallFrameAsync("thread/start", DraftParameters(following, firstGrant)), "error");
+        var mismatchMessage = Assert.IsType<string>(ReadString(mismatched, "message"));
+        Assert.EndsWith("(draft.GrantMismatch)", mismatchMessage);
+        Assert.DoesNotContain(following, mismatchMessage);
+        Assert.DoesNotContain(firstGrant, mismatchMessage);
         Assert.Null(await desktop.TryCallAsync("thread/start", DraftParameters(pinned, Guid.NewGuid().ToString("N"))));
         Assert.DoesNotContain(fixture.B, fixture.Prepared.Keys);
         Assert.Empty(fixture.Threads);
@@ -1265,11 +1271,16 @@ public sealed class CodexAppServerMultiplexerTests
             throw new EndOfStreamException();
         }
 
-        public async Task<JsonElement?> TryCallAsync(string method, object parameters)
+        public async Task<JsonElement> CallFrameAsync(string method, object parameters)
         {
             var id = $"client-{++_next}";
             await SendAsync(new { id, method, @params = parameters });
-            var response = await ReadAsync(frame => ReadString(frame, "id") == id && ReadString(frame, "method") is null);
+            return await ReadAsync(frame => ReadString(frame, "id") == id && ReadString(frame, "method") is null);
+        }
+
+        public async Task<JsonElement?> TryCallAsync(string method, object parameters)
+        {
+            var response = await CallFrameAsync(method, parameters);
             return response.TryGetProperty("result", out var result) ? result : null;
         }
 

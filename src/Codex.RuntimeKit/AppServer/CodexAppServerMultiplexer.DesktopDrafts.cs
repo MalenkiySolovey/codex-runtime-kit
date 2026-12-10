@@ -9,6 +9,16 @@ public sealed partial class CodexAppServerMultiplexer
     private readonly Dictionary<string, DesktopDraftStart> _desktopDraftStarts = new(StringComparer.Ordinal);
     private bool _requireDesktopDraftStart;
 
+    private enum DesktopDraftRejection
+    {
+        MarkerOutsideStart,
+        MarkerMissing,
+        MarkerMalformed,
+        GrantMismatch,
+        GrantStale,
+        ClaimChanged,
+    }
+
     internal void RequireDesktopDraftStarts()
     {
         lock (_selection) _requireDesktopDraftStart = true;
@@ -50,18 +60,25 @@ public sealed partial class CodexAppServerMultiplexer
         var supplied = config?.TryGetPropertyValue(DesktopDraftStartField, out value) == true;
         if (method != "thread/start" || connection is not { } desktop)
         {
-            if (supplied) throw new CodexMultiplexerException(UnverifiedDraftStart);
+            if (supplied) throw RejectDraftStart(DesktopDraftRejection.MarkerOutsideStart);
             return null;
         }
         lock (_selection)
         {
-            if (!supplied && !_requireDesktopDraftStart) return null;
+            if (!supplied)
+            {
+                if (!_requireDesktopDraftStart) return null;
+                throw RejectDraftStart(DesktopDraftRejection.MarkerMissing);
+            }
             if (value is not JsonObject marker || marker.Count != 2 ||
                 marker["draftId"] is not JsonValue id || !id.TryGetValue<string>(out var draftId) || !IsDesktopDraftId(draftId) ||
-                marker["ticket"] is not JsonValue token || !token.TryGetValue<string>(out var ticket) || ticket.Length != 32 ||
-                !_desktopDraftStarts.TryGetValue(draftId, out var issued) || issued.Claimed || issued.Connection != desktop ||
-                issued.Ticket != ticket || !IsCurrentDesktopDraftStart(issued))
-                throw new CodexMultiplexerException(UnverifiedDraftStart);
+                marker["ticket"] is not JsonValue token || !token.TryGetValue<string>(out var ticket) || ticket.Length != 32)
+                throw RejectDraftStart(DesktopDraftRejection.MarkerMalformed);
+            if (!_desktopDraftStarts.TryGetValue(draftId, out var issued) || issued.Claimed ||
+                issued.Connection != desktop || issued.Ticket != ticket)
+                throw RejectDraftStart(DesktopDraftRejection.GrantMismatch);
+            if (!IsCurrentDesktopDraftStart(issued))
+                throw RejectDraftStart(DesktopDraftRejection.GrantStale);
 
             // This marker belongs to the Desktop transport, not the worker or its configuration.
             config!.Remove(DesktopDraftStartField);
@@ -77,8 +94,11 @@ public sealed partial class CodexAppServerMultiplexer
         lock (_selection)
             if (!_desktopDraftStarts.TryGetValue(claimed.DraftId, out var issued) || issued != claimed ||
                 !IsCurrentDesktopDraftStart(claimed))
-                throw new CodexMultiplexerException(UnverifiedDraftStart);
+                throw RejectDraftStart(DesktopDraftRejection.ClaimChanged);
     }
+
+    private static CodexMultiplexerException RejectDraftStart(DesktopDraftRejection reason) =>
+        new($"{UnverifiedDraftStart} (draft.{reason})");
 
     private bool IsCurrentDesktopDraftStart(DesktopDraftStart issued) =>
         issued.AdmissionRevision == _membershipRevision && issued.Expires > DateTimeOffset.UtcNow &&
