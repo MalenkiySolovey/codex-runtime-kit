@@ -17,19 +17,25 @@ internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string 
 {
     private static readonly Version Baseline = new(26, 1120, 6357, 0);
     private static readonly Version PreviousSplitRenderer = new(26, 1123, 12889, 0);
-    private static readonly Version CurrentStore = new(26, 1123, 13983, 0);
+    private static readonly Version NovemberStore = new(26, 1123, 13983, 0);
+    private static readonly Version DecemberStore = new(26, 1201, 5006, 0);
     private static readonly CodexManagedDesktopRecipe BaselineRecipe = new(
         CodexMultiplexerProtocol.NativeVersion, "2A1EC3F1DD463FD30224BE4C0C67D3FE83D3D863A3D7539CCAD366952436D2AA",
         "C524092E7DF40F372081771FE2AFE1B2FDF4920C6DF014C5432B4517A5330BA0", "/assets/348410.f0081c7d18.js");
-    private static readonly CodexManagedDesktopRecipe CurrentStoreRecipe = new(
+    private static readonly CodexManagedDesktopRecipe NovemberStoreRecipe = new(
         "0.173.0-alpha.4.1", "6C6B97A54DB72D435DAD217F7A428ADD2B40318F4CB077409AD1945BD7923541",
         "3242972EDAA620CCB7D50A7BD5CC6C62815D0334ADE4303808911E483AE8AED9", "/assets/348410.edd33fd3e8.js",
         "5609FFC31BE92C3FEA3193BEC625386595BDB74B84C48916C096D6EBE191C578", HasBrowserToolConfig: true);
+    private static readonly CodexManagedDesktopRecipe DecemberStoreRecipe = new(
+        "0.174.0-alpha.17", "C1EF067DED4F73A84D01BEF762949B2003E0D69A12D08397B362B343C199D20A",
+        "3637CF86F724B539BA16B15E633E7F509426EAEF9924A9AFAE46060A4CD48094", "/assets/348410.814aad19a5.js",
+        "8B134F495F406732C14870888991317C06739DF93534D17987A3DC7B5521901F", HasBrowserToolConfig: true);
 
     internal static CodexManagedDesktopRecipe? For(Version? desktopVersion)
     {
         if (desktopVersion == Baseline) return BaselineRecipe;
-        return desktopVersion == CurrentStore ? CurrentStoreRecipe : null;
+        if (desktopVersion == NovemberStore) return NovemberStoreRecipe;
+        return desktopVersion == DecemberStore ? DecemberStoreRecipe : null;
     }
 
     internal static string RendererArchiveName(Version desktopVersion) =>

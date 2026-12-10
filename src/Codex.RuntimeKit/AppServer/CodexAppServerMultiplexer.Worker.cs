@@ -187,8 +187,12 @@ public sealed partial class CodexAppServerMultiplexer
                 {
                     var id = checked(++_nextId);
                     var frame = JsonSerializer.SerializeToElement(new { id, method, @params = parameters });
-                    if (migration is null && !Scope.TryAdmit(frame))
-                        throw new CodexMultiplexerException("The request is outside the bound profile, model, or effective configuration.");
+                    if (migration is null)
+                    {
+                        var admission = Scope.CheckAdmission(frame);
+                        if (admission != CodexDesktopThreadScope.Admission.Accepted)
+                            throw new CodexMultiplexerException($"The request is outside the bound profile, model, or effective configuration (scope.{admission}).");
+                    }
                     var payload = JsonSerializer.SerializeToUtf8Bytes(frame);
                     packet = migration is null ? Scope.PrepareNativeRequest(frame, payload) : payload;
                     pending = new(method, thread, execution, reserved ? null : revision, migration, scope);

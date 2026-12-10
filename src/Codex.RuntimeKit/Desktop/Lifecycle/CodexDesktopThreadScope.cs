@@ -10,6 +10,32 @@ namespace Codex.RuntimeKit.Desktop.Lifecycle;
 internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, CodexProfileRevision revision,
     string providerId, string? defaultModel, Guid workerId, bool multiplexed = false, bool hasBrowserToolConfig = false) : IDisposable
 {
+    internal enum Admission
+    {
+        Accepted,
+        ProtectedMethod,
+        ProviderMismatch,
+        ForeignThread,
+        ReplacementPending,
+        MissingThread,
+        InvalidModelSelection,
+        InvalidParameters,
+        HistoryOverride,
+        ForeignRollout,
+        InvalidConfiguration,
+        ConfigurationOverride,
+        RequestUserInputToolOverride,
+        BrowserToolOverride,
+        InvalidConfiguredEffort,
+        CatalogChanged,
+        CatalogUnavailable,
+        ModelOrEffortUnavailable,
+        TurnSettingsOverride,
+        RequestClosedOrDuplicate,
+        TurnAlreadyActive,
+        TurnLeaseUnavailable,
+    }
+
     private const string ConfiguredEffort = "model_reasoning_effort";
 
     private static readonly HashSet<string> ProtectedMethods = new(StringComparer.Ordinal)
@@ -31,49 +57,56 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         "thread/start" or "thread/resume" or "thread/fork" or "turn/start" or "review/start" or
         "thread/compact/start" or "thread/shellCommand";
 
-    public bool TryAdmit(JsonElement frame, Guid connection = default)
+    public bool TryAdmit(JsonElement frame, Guid connection = default) => CheckAdmission(frame, connection) == Admission.Accepted;
+
+    internal Admission CheckAdmission(JsonElement frame, Guid connection = default)
     {
-        if (!frame.TryGetProperty("method", out var name)) return true;
+        if (!frame.TryGetProperty("method", out var name)) return Admission.Accepted;
         var method = name.GetString();
         if (method is null || ProtectedMethods.Contains(method) ||
             method.StartsWith("account/login/", StringComparison.Ordinal) ||
             method.StartsWith("threadSection/", StringComparison.Ordinal) && !(multiplexed && method == "threadSection/list"))
         {
-            return false;
+            return Admission.ProtectedMethod;
         }
 
         var parameters = frame.TryGetProperty("params", out var value) ? value : default;
         if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("modelProvider", out var provider) &&
-            provider.ValueKind != JsonValueKind.Null && !provider.ValueEquals(providerId)) return false;
+            provider.ValueKind != JsonValueKind.Null && !provider.ValueEquals(providerId)) return Admission.ProviderMismatch;
         var thread = ReadId(parameters, "threadId");
         if (thread is { } scoped && !Owns(scoped) && !(multiplexed && method == "thread/read" && bindings.Find(scoped) is null))
-            return false;
+            return Admission.ForeignThread;
         if (!multiplexed && thread is { } candidate && !CodexMultiplexerProtocol.IsStoredThreadRead(method) &&
-            bindings.HasPendingReplacement(candidate)) return false;
+            bindings.HasPendingReplacement(candidate)) return Admission.ReplacementPending;
         if ((method.StartsWith("thread/", StringComparison.Ordinal) || method.StartsWith("turn/", StringComparison.Ordinal) ||
             method == "review/start") && method is not ("thread/start" or "thread/list" or "thread/loaded/list") &&
             thread is null)
         {
-            return false;
+            return Admission.MissingThread;
         }
 
         var validatesSelection = IsExecutionBoundary(method) || method == "thread/settings/update";
         var selection = default(ModelSelection);
-        if (validatesSelection &&
-            (!TryReadModelSelection(parameters, out selection) || !HasBoundRoute(method, parameters, thread, ref selection) ||
-                !HasBoundModel(thread, method == "thread/resume", selection))) return false;
+        if (validatesSelection)
+        {
+            if (!TryReadModelSelection(parameters, out selection)) return Admission.InvalidModelSelection;
+            var route = CheckBoundRoute(method, parameters, thread, ref selection);
+            if (route != Admission.Accepted) return route;
+            var model = CheckBoundModel(thread, method == "thread/resume", selection);
+            if (model != Admission.Accepted) return model;
+        }
         if (method == "turn/settings/update" && parameters.ValueKind == JsonValueKind.Object &&
             (HasValue(parameters, "model") || HasValue(parameters, "effort") || HasValue(parameters, "summary") ||
-                parameters.TryGetProperty("serviceTier", out _))) return false;
-        if (!frame.TryGetProperty("id", out var id)) return true;
+                parameters.TryGetProperty("serviceTier", out _))) return Admission.TurnSettingsOverride;
+        if (!frame.TryGetProperty("id", out var id)) return Admission.Accepted;
 
         lock (_sync)
         {
             var key = (connection, id.GetRawText());
-            if (_disposed || _requests.ContainsKey(key)) return false;
+            if (_disposed || _requests.ContainsKey(key)) return Admission.RequestClosedOrDuplicate;
             if (!multiplexed && method is ("turn/start" or "review/start" or "thread/compact/start" or "thread/shellCommand"))
             {
-                if (thread is not { } turnThread || _turns.ContainsKey(turnThread)) return false;
+                if (thread is not { } turnThread || _turns.ContainsKey(turnThread)) return Admission.TurnAlreadyActive;
                 try
                 {
                     _turns.Add(turnThread, bindings.AcquireTurn(turnThread, revision.ProfileId, revision,
@@ -81,12 +114,12 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
                 {
-                    return false;
+                    return Admission.TurnLeaseUnavailable;
                 }
             }
 
             _requests[key] = new(method, thread, selection);
-            return true;
+            return Admission.Accepted;
         }
     }
 
@@ -285,30 +318,41 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         "apps.connector_openai_pages.tools" or "features.request_permissions_tool" ||
         hasBrowserToolConfig && property is { Name: "mcp_servers.node_repl", Value.ValueKind: JsonValueKind.Object };
 
-    private bool HasBoundRoute(string method, JsonElement parameters, Guid? thread, ref ModelSelection selection)
+    private Admission CheckBoundRoute(string method, JsonElement parameters, Guid? thread, ref ModelSelection selection)
     {
-        if (parameters.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return true;
-        if (parameters.ValueKind != JsonValueKind.Object) return false;
-        if (parameters.TryGetProperty("history", out var history) && history.ValueKind != JsonValueKind.Null) return false;
+        if (parameters.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return Admission.Accepted;
+        if (parameters.ValueKind != JsonValueKind.Object) return Admission.InvalidParameters;
+        if (parameters.TryGetProperty("history", out var history) && history.ValueKind != JsonValueKind.Null)
+            return Admission.HistoryOverride;
         if (parameters.TryGetProperty("path", out var suppliedPath) && suppliedPath.ValueKind != JsonValueKind.Null &&
-            (method != "thread/resume" || thread is not { } threadId || !MatchesNativeRollout(threadId, suppliedPath))) return false;
+            (method != "thread/resume" || thread is not { } threadId || !MatchesNativeRollout(threadId, suppliedPath)))
+            return Admission.ForeignRollout;
 
-        if (!parameters.TryGetProperty("config", out var config) || config.ValueKind == JsonValueKind.Null) return true;
-        if (config.ValueKind != JsonValueKind.Object) return false;
+        if (!parameters.TryGetProperty("config", out var config) || config.ValueKind == JsonValueKind.Null) return Admission.Accepted;
+        if (config.ValueKind != JsonValueKind.Object) return Admission.InvalidConfiguration;
         foreach (var property in config.EnumerateObject())
         {
-            if (!IsThreadPreparation(method)) return false;
+            if (!IsThreadPreparation(method)) return Admission.ConfigurationOverride;
             if (IsDesktopToolOverride(property)) continue;
             // The Store host sends this opt-out when it cannot read the connector's approval configuration.
             if (hasBrowserToolConfig && property is { Name: "apps.connector_openai_olympic.enabled", Value.ValueKind: JsonValueKind.False })
                 continue;
-            if (property.Name != ConfiguredEffort || property.Value.ValueKind != JsonValueKind.String ||
+            if (property.Name != ConfiguredEffort)
+            {
+                return property.Name switch
+                {
+                    "tools.experimental_request_user_input.enabled" => Admission.RequestUserInputToolOverride,
+                    "apps.connector_openai_olympic.enabled" or "mcp_servers.node_repl" => Admission.BrowserToolOverride,
+                    _ => Admission.ConfigurationOverride,
+                };
+            }
+            if (property.Value.ValueKind != JsonValueKind.String ||
                 property.Value.GetString() is not { Length: > 0 } configured || selection.Effort is not null && selection.Effort != configured)
-                return false;
+                return Admission.InvalidConfiguredEffort;
             selection = selection with { Effort = configured };
         }
 
-        return true;
+        return Admission.Accepted;
     }
 
     private void RememberNativeRollout(Guid threadId, JsonElement result)
@@ -347,24 +391,31 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         }
     }
 
-    private bool HasBoundModel(Guid? thread, bool resume, ModelSelection selected)
+    private Admission CheckBoundModel(Guid? thread, bool resume, ModelSelection selected)
     {
-        if (revision.CatalogPath is null) return true;
+        if (revision.CatalogPath is null) return Admission.Accepted;
         var previous = thread is { } existing ? GetSelection(existing) : default;
         var model = selected.Model ?? (resume ? previous.Model : null);
         var effort = selected.Effort ?? (resume && selected.Model is null ? previous.Effort : null);
-        if (model is null && effort is null) return true;
+        if (model is null && effort is null) return Admission.Accepted;
         try
         {
             CodexProfileFiles.ValidateLocalPath(revision.CatalogPath);
             var catalog = File.ReadAllBytes(revision.CatalogPath);
-            if (CodexProfileRevisionStore.Hash(catalog) != revision.CatalogHash) return false;
-            CodexModelCatalog.ValidateSelection(catalog, new(model ?? previous.Model ?? defaultModel, effort, null, null));
-            return true;
+            if (CodexProfileRevisionStore.Hash(catalog) != revision.CatalogHash) return Admission.CatalogChanged;
+            try
+            {
+                CodexModelCatalog.ValidateSelection(catalog, new(model ?? previous.Model ?? defaultModel, effort, null, null));
+                return Admission.Accepted;
+            }
+            catch (InvalidDataException)
+            {
+                return Admission.ModelOrEffortUnavailable;
+            }
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            return false;
+            return Admission.CatalogUnavailable;
         }
     }
 

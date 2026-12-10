@@ -140,10 +140,12 @@ public sealed class CodexDesktopThreadScopeTests
         Assert.Single(nativeConfig.EnumerateObject());
         Assert.Equal("max", nativeConfig.GetProperty("model_reasoning_effort").GetString());
         overrides["model_reasoning_effort"] = "ultra";
-        Assert.False(scope.TryAdmit(Request(2, "thread/start", new { model = "bound-model", config = overrides })));
+        Assert.Equal(CodexDesktopThreadScope.Admission.ModelOrEffortUnavailable,
+            scope.CheckAdmission(Request(2, "thread/start", new { model = "bound-model", config = overrides })));
         overrides["model_reasoning_effort"] = "medium";
         overrides["model_provider"] = "different-provider";
-        Assert.False(scope.TryAdmit(Request(3, "thread/start", new { model = "bound-model", config = overrides })));
+        Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride,
+            scope.CheckAdmission(Request(3, "thread/start", new { model = "bound-model", config = overrides })));
 
         var threadId = Guid.NewGuid();
         bindings.BindNativeThread(threadId, revision);

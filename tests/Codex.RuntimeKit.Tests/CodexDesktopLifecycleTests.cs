@@ -132,6 +132,7 @@ public sealed class CodexDesktopLifecycleTests
     [InlineData("26.1120.6357.0")]
     [InlineData("26.1123.12889.0")]
     [InlineData("26.1123.13983.0")]
+    [InlineData("26.1201.5006.0")]
     public void ParentLifetime_ReplacesOnlyTheOwnedSupervisorOnTheVerifiedBuild(string build)
     {
         var version = Version.Parse(build);
@@ -165,6 +166,8 @@ public sealed class CodexDesktopLifecycleTests
     [InlineData("26.1123.12889.0", "webview.asar", null)]
     [InlineData("26.1123.13983.0", "webview.asar", "/assets/348410.edd33fd3e8.js")]
     [InlineData("26.1123.13984.0", "app.asar", null)]
+    [InlineData("26.1201.5006.0", "webview.asar", "/assets/348410.814aad19a5.js")]
+    [InlineData("26.1201.5007.0", "app.asar", null)]
     public void ManagedDesktopTransportRequiresAnExactBuild(string build, string archive, string? runtimeEntry)
     {
         var version = Version.Parse(build);
