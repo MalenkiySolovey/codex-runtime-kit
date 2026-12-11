@@ -117,26 +117,38 @@
 
   const withNativeContext = (anchor, child) => {
     const { Scopes, React } = components;
-
     const intlContext = window.__REACT_INTL_CONTEXT__;
-    let app, intl;
-    // Read only the version-matched presentation providers from the footer's ancestry.
-    // Values stay inside the renderer and reach the original components through React.
+    const values = new Map();
+    let intl;
+    // Keep the closest value for each context from the verified footer ancestry.
     let node = hostFiber(anchor);
     for (let depth = 0; node && depth < 256; depth++, node = node.return) {
       const context = node.type;
       if (context?.$$typeof !== Symbol.for("react.context")) continue;
       const value = node.memoizedProps?.value;
-      if (!app && value instanceof Map && Scopes.some((scope) => typeof scope?.id === "symbol" &&
-          scope.__scopeBrand === context.displayName && value.has(scope.id))) {
-        app = { context, value };
-      }
+      if (value instanceof Map && !values.has(context)) values.set(context, value);
       if (!intl && context === intlContext && value) intl = { context, value };
     }
 
-    if (!app) return null;
+    const providers = new Set();
+    for (const [context, value] of values)
+      if (Scopes.some(scope => typeof scope?.id === "symbol" && scope.__scopeBrand === context.displayName && value.has(scope.id)))
+        providers.add(context);
+    if (!providers.size) return null;
+
+    // Native subscriptions resolve their instance through a separate scope registry.
+    // Bridge the registry only when it points to a verified scope provider.
+    const registry = [...values].find(([, value]) =>
+      Scopes.some(scope => typeof scope?.id === "symbol" && providers.has(value.get(scope.id))));
+    if (registry) {
+      for (const context of registry[1].values())
+        if (values.has(context)) providers.add(context);
+      providers.add(registry[0]);
+    }
+
     if (intl) child = React.createElement(intl.context, { value: intl.value }, child);
-    return React.createElement(app.context, { value: app.value }, child);
+    for (const context of providers) child = React.createElement(context, { value: values.get(context) }, child);
+    return child;
   };
 
   const AnalyticsDetails = ({ report, period, setPeriod }) => {

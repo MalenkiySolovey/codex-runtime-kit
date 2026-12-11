@@ -10,7 +10,7 @@ const event = 'ccc-managed-api-usage-scope';
 const a = 'a'.repeat(64), b = 'b'.repeat(64), aLater = 'c'.repeat(64);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(native) {
+function setup(native, withScopeRegistry = false) {
   function element() {
     const attributes = new Map();
     const children = [];
@@ -42,8 +42,17 @@ function setup(native) {
   footer.contains = node => footer.children.includes(node);
   const scope = { id: Symbol('app'), __scopeBrand: 'test-app' };
   const context = { $$typeof: Symbol.for('react.context'), displayName: scope.__scopeBrand };
+  const usageScope = { id: Symbol('usage'), __scopeBrand: 'test-usage' };
+  const usageContext = { $$typeof: Symbol.for('react.context'), displayName: usageScope.__scopeBrand };
+  const registryContext = { $$typeof: Symbol.for('react.context') };
   function profileFooter() { return ['codex.profileFooter.openProfileMenu', 'codex.profileFooter.openSettings']; }
-  anchor.__reactFiber$fixture = { type: profileFooter, return: { type: context, memoizedProps: { value: new Map([[scope.id, {}]]) } } };
+  const appProvider = { type: context, memoizedProps: { value: new Map([[scope.id, {}]]) } };
+  if (withScopeRegistry) {
+    appProvider.return = { type: registryContext,
+      memoizedProps: { value: new Map([[scope.id, context], [usageScope.id, usageContext]]) },
+      return: { type: usageContext, memoizedProps: { value: new Map([[usageScope.id, {}]]) } } };
+  }
+  anchor.__reactFiber$fixture = { type: profileFooter, return: appProvider };
   const dom = { documentElement: html, body, scripts: [{ type: 'module', src: 'app://-/assets/fixture.js' }],
     addEventListener() {}, createElement: () => Object.assign(element(), { dataset: {} }), querySelector: () => null,
     querySelectorAll: selector => ["[data-app-shell-header-toolbar]", "button[aria-label][data-state]"].includes(selector) ? [anchor]
@@ -51,7 +60,16 @@ function setup(native) {
   const renders = [];
   let latestNative;
   const renderers = { createRoot: () => ({ render(view) {
-    latestNative = view.children[0];
+    const providers = new Map();
+    while (typeof view.type !== 'function') {
+      providers.set(view.type, view.properties.value);
+      view = view.children[0];
+    }
+    if (withScopeRegistry && (!providers.get(usageContext)?.has(usageScope.id) ||
+        providers.get(registryContext)?.get(usageScope.id) !== usageContext)) {
+      throw new Error('Missing scope instance');
+    }
+    latestNative = view;
     renders.push(latestNative.properties.payload.compact);
   }, unmount() { latestNative = undefined; } }) };
   const requireRuntime = key => key === 'usage' ? { AmbientUsageRailMenu() {} } : renderers;
@@ -114,6 +132,17 @@ for (const native of [true, false]) {
     view.cleanup();
   });
 }
+
+test('native API usage inherits the footer scope registry and the registered usage scope', async () => {
+  const view = setup(true, true);
+  view.change(a);
+  view.update(a, 'A meter');
+  view.release();
+  await flush();
+  assert.equal(view.roots(), 1);
+  assert.equal(view.latest(), 'A meter');
+  view.cleanup();
+});
 
 test('completion of the asynchronously loaded native components does not mount the previous scope', async () => {
   const view = setup(true);
