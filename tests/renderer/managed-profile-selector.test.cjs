@@ -18,7 +18,7 @@ const startField = 'codex_runtime_kit.draft_start';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConnectionPicker = true, useScopeRegistry = false,
-  rendererUrl = 'app://-/index.html' } = {}) {
+  rendererUrl = 'app://-/index.html', scopeProviderDepth = 0 } = {}) {
   let focused;
   function element(tag) {
     const listeners = new Map();
@@ -84,9 +84,18 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
   const appScope = { id: Symbol('AppScope') };
   const registry = reactContext();
   const appProvider = reactContext();
-  const chain = new Map([[appScope.id, {}]]);
-  const contextAncestry = useScopeRegistry ? { type: appProvider, memoizedProps: { value: chain },
-    return: { type: registry, memoizedProps: { value: new Map([[appScope.id, appProvider]]) } } } : null;
+  const cache = queryClient ?? { resetQueries: async () => {} };
+  const scopeInstance = { queryClient: cache };
+  const chain = new Map([[appScope.id, scopeInstance]]);
+  const scope = { chain: new Map(chain), get: () => manager, queryClient: cache };
+  const unrelatedScope = { chain: new Map([[appScope.id, { queryClient: cache }]]),
+    get: () => { throw new Error('Unrelated scope must not be used'); }, queryClient: cache };
+  let appProviderFiber = { type: appProvider, memoizedProps: { value: chain } };
+  for (let depth = 0; depth < scopeProviderDepth; depth++) appProviderFiber = { return: appProviderFiber };
+  const scopeFiber = { type: reactContext(), memoizedProps: { value: scope }, return: appProviderFiber };
+  const unrelatedFiber = { type: reactContext(), memoizedProps: { value: unrelatedScope }, return: scopeFiber };
+  const contextAncestry = useScopeRegistry ? { type: registry,
+    memoizedProps: { value: new Map([[appScope.id, appProvider]]) }, return: unrelatedFiber } : null;
   function setScope(threadId, draftId) {
     editor.__reactFiber$fixture = { memoizedProps: { conversationId: threadId, executionTargetHostId: 'local',
       browserConversationId: draftId && draftPrefix + draftId }, return: { memoizedProps: { conversationId: threadId }, return: contextAncestry } };
@@ -106,7 +115,6 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
   const source = script.replace(entrySlot, JSON.stringify(runtimeEntry))
     .replace('/* CODEX_MANAGED_PROFILES_SCOPE_REGISTRY */ false', JSON.stringify(useScopeRegistry))
     .replace('import(runtimeEntry)', 'loadNativeModules(runtimeEntry)');
-  const scope = { get: () => manager, queryClient: queryClient ?? { resetQueries: async () => {} } };
   const loadNativeModules = async entry => {
     assert.equal(entry, runtimeEntry);
     return { __webpack_require__: module => {
@@ -117,9 +125,8 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
         iP: (value, token) => {
           assert.equal(value, chain);
           assert.equal(token, appScope);
-          return scope;
+          return scopeInstance;
         },
-        Q0: value => value,
       };
       if (module === 'Dgwo') return { p: 'native-manager' };
       throw new Error(`Unexpected native module: ${module}`);
@@ -460,10 +467,10 @@ test('a delayed native opening uses only its own one-time grant after navigation
   view.cleanup();
 });
 
-test('the Store scope registry binds a normal draft without exposing the global picker', async () => {
+test('the Store scope registry binds a restored draft to its own native scope and hides the global picker', async () => {
   const { manager, original, requests } = nativeManager();
   const view = setup('en', { initialDraft: firstDraft, manager, useScopeRegistry: true, showGlobalConnectionPicker: false,
-    rendererUrl: 'app://-/index.html?restoreLastRoute=1' });
+    rendererUrl: 'app://-/index.html?restoreLastRoute=1', scopeProviderDepth: 320 });
   view.update({ ...draftState(firstDraft, firstTicket), defaultId: first, defaultLabel: 'A' });
   await flush();
   assert.equal(view.button(view.footerRow, 'Default: A'), undefined);

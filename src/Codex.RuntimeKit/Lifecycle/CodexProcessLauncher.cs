@@ -14,6 +14,7 @@ public sealed record CodexProcessLaunchOptions(
     int? DesktopSupervisorProcessId = null)
 {
     public CodexManagedDesktopBackend? ManagedBackend { get; init; }
+    /// <summary>The Desktop startup profile path, before Windows applies package redirection.</summary>
     public string? DesktopUserDataDirectory { get; init; }
     public bool UseRegisteredDesktopActivation { get; init; }
 }
@@ -66,7 +67,8 @@ public static class CodexProcessLauncher
                 throw new ArgumentException("Desktop user data requires a Desktop launch.", nameof(options));
             CodexProfileFiles.ValidateLocalPath(explicitDesktopProfile);
         }
-        CodexDesktopManagedLauncher.ConfigureProfileStart(startInfo, desktopProfile, enableLoopbackDebugging);
+        CodexDesktopManagedLauncher.ConfigureProfileStart(startInfo, desktopProfile, enableLoopbackDebugging,
+            useElectronProfileOverride: desktopAlias is null);
         if (options.ManagedBackend is { } backend)
         {
             if (desktopInstallation is null) throw new ArgumentException("A managed Desktop backend requires a Desktop launch.", nameof(options));

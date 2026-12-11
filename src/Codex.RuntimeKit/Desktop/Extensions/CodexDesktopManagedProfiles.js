@@ -58,7 +58,7 @@
 
   function findContext(root, context) {
     if (context?.$$typeof !== Symbol.for('react.context')) return null;
-    for (let node = root, depth = 0; node && depth < 256; node = node.return) {
+    for (let node = root; node; node = node.return) {
       if (node.type === context) return node.memoizedProps?.value;
     }
     return null;
@@ -74,8 +74,19 @@
     const contexts = findContext(root, registry);
     const chain = contexts instanceof Map ? findContext(root, contexts.get(appScope.id)) : null;
     if (!(chain instanceof Map) || !chain.has(appScope.id)) return null;
-    const { iP: findInstance, Q0: publicScope } = require('oRPZ');
-    return publicScope(findInstance(chain, appScope));
+    const { iP: findInstance } = require('oRPZ');
+    const instance = findInstance(chain, appScope);
+    if (!instance) return null;
+
+    // A native scope context exposes the manager and query client. Require it to resolve
+    // the same AppScope instance as the editor's registry before using either service.
+    for (let node = root; node; node = node.return) {
+      if (node.type?.$$typeof !== Symbol.for('react.context')) continue;
+      const scope = node.memoizedProps?.value;
+      if (typeof scope?.get === 'function' && scope.chain instanceof Map &&
+          scope.chain.get(appScope.id) === instance && scope.queryClient === instance.queryClient) return scope;
+    }
+    return null;
   }
 
   function attachDraftManager() {

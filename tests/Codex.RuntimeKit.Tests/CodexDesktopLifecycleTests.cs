@@ -43,6 +43,25 @@ public sealed class CodexDesktopLifecycleTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DesktopProfileStart_PreservesStoreRedirectionAndIsolatedOverrides(bool useElectronProfileOverride)
+    {
+        using var temp = new TemporaryDirectory();
+        var profile = Path.Combine(temp.Path, "Codex", "web", "Codex");
+        var start = new ProcessStartInfo();
+        start.Environment["CODEX_ELECTRON_USER_DATA_PATH"] = Path.Combine(temp.Path, "inherited");
+
+        CodexDesktopManagedLauncher.ConfigureProfileStart(start, profile, enableLoopbackDebugging: true,
+            useElectronProfileOverride);
+
+        Assert.Equal(["--user-data-dir=" + profile, "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"],
+            start.ArgumentList);
+        Assert.Equal(useElectronProfileOverride, start.Environment.TryGetValue("CODEX_ELECTRON_USER_DATA_PATH", out var configured));
+        if (useElectronProfileOverride) Assert.Equal(profile, configured);
+    }
+
     [Fact]
     public async Task ManagedLaunch_RequiresConsentBeforeInspectingOrStarting()
     {
