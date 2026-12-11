@@ -459,7 +459,9 @@
     } else currentView = view;
     refreshComposerQueries();
 
-    if (profile?.parentElement) {
+    const hasProfileAnchor = !!profile?.parentElement;
+    // Keep the default connection and its actions for future use. The host currently exposes only chat switching.
+    if (hasProfileAnchor && state.showGlobalConnectionPicker === true) {
       footer ??= makeButton('', button => showDialog('global', button));
       footer.setAttribute(marker, 'global');
       footer.setAttribute('aria-haspopup', 'dialog');
@@ -493,10 +495,14 @@
     } else {
       footer?.remove();
       menuRow?.remove();
+      footerLayout?.remove();
+      footerLayout = null;
+      if (dialog?.scope === 'global' || dialog?.scope === 'defaults' && dialog.defaultsScope === 'global')
+        closeDialog(false);
     }
     const usageViewMatches = (view?.key ?? null) === (state.viewKey ?? null) &&
       (view?.threadId ?? null) === (state.threadId ?? null);
-    publishUsageScope(!awaitingDefault && footer?.isConnected && usageViewMatches ? state.usageScope : null);
+    publishUsageScope(!awaitingDefault && hasProfileAnchor && usageViewMatches ? state.usageScope : null);
 
     if (view) {
       if (!composer) {
@@ -541,7 +547,7 @@
       const request = action;
       action = null;
       return { context: currentView ? { key: currentView.key, threadId: currentView.threadId, draftId: currentView.draftId } : null,
-        request, anchored: !!footer?.isConnected, composer: !!composer?.isConnected,
+        request, anchored: !!readFooter()?.parentElement, composer: !!composer?.isConnected,
         connected: typeof window.electronBridge?.sendMessageFromView === 'function' };
     },
     update(next) {

@@ -18,7 +18,7 @@ public sealed class CodexDesktopManagedProfileAttachment
 {
     private const string ExtensionId = "ccc.managed-profiles";
     private const string RuntimeEntrySlot = "/* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null";
-    internal const string TemplateSha256 = "708C1AEE9C9BCAC1EFCFD13C44FFC02860289172BA093A4C058BFBF292BB48DC";
+    internal const string TemplateSha256 = "DA9B3100868D06AF48054C4770A1652E97C89CDF5DE3B7E449A0C33AFB326CC9";
     internal const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopManagedProfiles.js";
     private const string ActionUnavailable = "The selected profile action is unavailable.";
     private const int PageSize = 32;

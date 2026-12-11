@@ -17,7 +17,7 @@ const draftPrefix = 'client-new-thread:';
 const startField = 'codex_runtime_kit.draft_start';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(lang = 'en', { initialDraft, manager, queryClient } = {}) {
+function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConnectionPicker = true } = {}) {
   let focused;
   function element(tag) {
     const listeners = new Map();
@@ -115,7 +115,7 @@ function setup(lang = 'en', { initialDraft, manager, queryClient } = {}) {
     threadId: initialDraft ? null : thread, nonce: randomUUID(), revision: 7, page: 0, total: 2,
     chatId: first, chatLabel: 'A', profiles: [{ id: first, label: 'A', available: true },
       { id: second, label: 'B', available: true }] };
-  const update = changes => extension.update({ ...state, ...changes });
+  const update = changes => extension.update({ ...state, ...(showGlobalConnectionPicker ? { showGlobalConnectionPicker } : {}), ...changes });
   const dialog = () => body.children.find(e => e.open);
   const action = () => extension.consume().request;
   const descendants = e => [e, ...e.children.flatMap(descendants)];
@@ -394,6 +394,17 @@ test('the default control keeps the native footer button intact and cleans up it
   view.cleanup();
   assert.deepEqual(view.footerRow.children, [view.nativeProfile]);
   assert.equal(view.head.children.length, 0);
+});
+
+test('the chat picker and API usage remain available when the global connection picker is hidden', () => {
+  const view = setup('en', { showGlobalConnectionPicker: false });
+  view.update({ usageScope: 'a'.repeat(64) });
+  assert.deepEqual(view.footerRow.children, [view.nativeProfile]);
+  assert.equal(view.head.children.length, 0);
+  assert.equal(view.read().anchored, true);
+  assert.equal(view.usageScope(), 'a'.repeat(64));
+  view.composer.click();
+  assert.ok(view.dialog());
 });
 
 test('a delayed native opening uses only its own one-time grant after navigation', async () => {
