@@ -20,6 +20,9 @@ public sealed record CodexThreadMigrationProposal(Guid ThreadId, Guid SourceProf
 
 public sealed partial class CodexAppServerMultiplexer
 {
+    // The main store can contain native chats created before connection ownership was recorded.
+    // This identity has no registration or worker. It can only be the source of a verified native continuation.
+    private static readonly Guid UnboundMainThreadOwner = new("9fa96fa1-7325-43bd-9ccf-f4f45fd57bd4");
     private readonly SemaphoreSlim _logicalViewGate = new(1, 1);
 
     public Task<CodexThreadBinding> ReplaceIdleThreadConnectionAsync(Guid threadId, Guid targetProfileId, long admissionRevision,
@@ -31,8 +34,10 @@ public sealed partial class CodexAppServerMultiplexer
             VerifyMembershipRevision(admissionRevision);
             RequireEnabled(targetProfileId);
         }
-        var binding = FindThreadOwner(threadId) ?? throw new CodexMultiplexerException("The selected chat has no verified owner.");
-        if (binding.ProfileId == targetProfileId) return Task.FromResult(binding);
+        var binding = FindThreadOwner(threadId);
+        if (binding is null && !_workspace.UsesMainHistory)
+            throw new CodexMultiplexerException("The selected chat has no verified owner.");
+        if (binding is not null && binding.ProfileId == targetProfileId) return Task.FromResult(binding);
         if (GetExecution(threadId) is not null)
             throw new CodexMultiplexerException("Stop this chat and wait for its current work to finish.");
         return ReplaceIdleThreadConnectionCoreAsync(threadId, targetProfileId, admissionRevision, cancellationToken);
@@ -49,9 +54,14 @@ public sealed partial class CodexAppServerMultiplexer
     }
 
     public Task<CodexThreadMigrationProposal> ProposeMigrationAsync(Guid threadId, Guid targetProfileId,
-        CancellationToken cancellationToken = default) =>
-        WithMigrationBoundaryAsync(threadId, targetProfileId,
+        CancellationToken cancellationToken = default)
+    {
+        var owner = FindThreadOwner(threadId);
+        if (owner is null || owner.ProfileId == UnboundMainThreadOwner)
+            throw new CodexMultiplexerException("The selected chat has no verified owner.");
+        return WithMigrationBoundaryAsync(threadId, targetProfileId,
             (boundary, _) => Task.FromResult(boundary.Proposal), cancellationToken);
+    }
 
     /// <summary>Replaces the connection of the same managed chat after authorization for the exact proposal.</summary>
     public async Task<CodexThreadBinding> MigrateIdleThreadAsync(CodexThreadMigrationProposal proposal,
@@ -96,8 +106,10 @@ public sealed partial class CodexAppServerMultiplexer
         Func<MigrationBoundary, CancellationToken, Task<T>> action, CancellationToken cancellationToken)
     {
         threadId = _bindings.CurrentNativeIdOf(threadId);
-        var binding = _bindings.Find(threadId) ?? throw new CodexMultiplexerException("The thread has unknown ownership.");
-        var source = GetProfile(binding.ProfileId);
+        var binding = _bindings.Find(threadId);
+        if (_workspace.UsesMainHistory && (binding is null || binding.ProfileId == UnboundMainThreadOwner))
+            return await WithUnboundMainThreadAsync(threadId, targetProfileId, action, cancellationToken).ConfigureAwait(false);
+        var source = GetProfile((binding ?? throw new CodexMultiplexerException("The thread has unknown ownership.")).ProfileId);
         var target = GetProfile(targetProfileId);
         if (source == target) throw new CodexMultiplexerException("Select a different connection for this chat.");
         // Acquiring in profile order prevents opposite-direction migrations from blocking one another.
@@ -212,17 +224,80 @@ public sealed partial class CodexAppServerMultiplexer
         }
     }
 
+    private async Task<T> WithUnboundMainThreadAsync<T>(Guid threadId, Guid targetProfileId,
+        Func<MigrationBoundary, CancellationToken, Task<T>> action, CancellationToken cancellationToken)
+    {
+        _workspace.ValidateCredentialStorage();
+        _bindings.RequireCurrentLogicalWriter(threadId);
+        VerifyReplacementResolved(threadId);
+        var target = GetProfile(targetProfileId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
+        var token = lifetime.Token;
+        await target.Gate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            RequireEnabled(target.Id);
+            await target.PrepareAsync(token).ConfigureAwait(false);
+            using var targetRevision = await target.Revisions.AcquireExecutionAsync(token).ConfigureAwait(false);
+            var worker = await GetWorkerAsync(target, token).ConfigureAwait(false);
+            var settings = CodexProfileConfiguration.ReadModelSettings(_store.ReadEffectiveConfiguration(targetRevision.Revision));
+            var (model, effort) = (settings.Model, settings.ReasoningEffort);
+            if (string.IsNullOrWhiteSpace(model))
+            {
+                using var control = await CodexVerifiedNativeWorker.OpenControlAsync(worker.Native, token).ConfigureAwait(false);
+                var catalog = await control.RequestAsync("model/list", new { limit = 100 }, cancellationToken: token).ConfigureAwait(false);
+                var data = Property(catalog, "data");
+                var defaults = data.ValueKind == JsonValueKind.Array
+                    ? data.EnumerateArray().Where(item => Property(item, "isDefault").ValueKind == JsonValueKind.True).ToArray() : [];
+                if (defaults is [var choice])
+                {
+                    model = ReadString(choice, "model");
+                    effort ??= ReadString(choice, "defaultReasoningEffort");
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(model))
+                throw new CodexMultiplexerException("The selected connection has no verified default model.");
+
+            // Read only from the verified native store. The old chat never obtains credentials
+            // or executes on behalf of the selected connection before the native fork is verified.
+            var (stored, context) = await WithWorkspaceReaderAsync(async (reader, ct) =>
+            {
+                var history = await ReadStoredMigrationThreadAsync(reader, threadId, null, ct, requireCold: true).ConfigureAwait(false);
+                await RequireNoUnverifiedMigrationAttachmentsAsync(reader, threadId, ct).ConfigureAwait(false);
+                var portable = await ReadPortableMigrationContextAsync(reader, history.RolloutPath, threadId, ct).ConfigureAwait(false);
+                return (history, portable);
+            }, token).ConfigureAwait(false);
+            await RequireTargetMediaSupportAsync(worker, model, context.Media, token).ConfigureAwait(false);
+            var source = _bindings.BindNativeThread(threadId, UnboundMainThreadOwner);
+            var proposal = new CodexThreadMigrationProposal(threadId, UnboundMainThreadOwner, target.Id,
+                string.Empty, targetRevision.Revision.RevisionId, stored.LastTurnId, model)
+            {
+                TargetModel = model,
+                TargetEffort = effort,
+                SourceBindingGeneration = source.Generation,
+                PortableContextDigest = context.Digest,
+            };
+            using var boundary = new MigrationBoundary(proposal, null, target, null, worker, stored.Cwd,
+                _bindings.AcquireThreadWriter(threadId, UnboundMainThreadOwner), source, null, null, default, stored.Thread, stored.Goal);
+            _bindings.RequireCurrentLogicalWriter(threadId);
+            return await action(boundary, token).ConfigureAwait(false);
+        }
+        finally { target.Gate.Release(); }
+    }
+
     private async Task<StoredMigrationThread> ReadStoredMigrationThreadAsync(ICodexAppServerRequests control, Guid threadId,
-        string expectedProvider, CancellationToken token, bool requireCold = false)
+        string? expectedProvider, CancellationToken token, bool requireCold = false)
     {
         var response = await control.RequestAsync("thread/read", new { threadId, includeTurns = true },
             cancellationToken: token).ConfigureAwait(false);
         var thread = Property(response, "thread");
         var status = ReadString(Property(thread, "status"), "type");
         if (ReadGuid(thread, "id") != threadId || status is not ("idle" or "notLoaded") ||
-            (requireCold && status != "notLoaded") || ReadString(thread, "modelProvider") != expectedProvider ||
+            (requireCold && status != "notLoaded") || ReadString(thread, "modelProvider") is not { Length: > 0 } provider ||
+            (expectedProvider is not null && provider != expectedProvider) ||
             ReadString(thread, "path") is not { } nativePath ||
-            ReadString(thread, "cwd") is not { } cwd || !CodexProfileRevisionStore.PathEquals(Path.GetFullPath(cwd), _project))
+            ReadString(thread, "cwd") is not { } cwd || !IsMigrationDirectory(cwd))
             throw new CodexMultiplexerException("The source thread has no verified idle, durable boundary in this project.");
 
         var turns = Property(thread, "turns");
@@ -242,6 +317,14 @@ public sealed partial class CodexAppServerMultiplexer
         return new(cwd, lastTurn, nativePath, thread, goal);
     }
 
+    private bool IsMigrationDirectory(string directory)
+    {
+        if (!_workspace.UsesMainHistory)
+            return CodexProfileRevisionStore.PathEquals(Path.GetFullPath(directory), _project);
+        CodexProfileFiles.ValidateLocalPath(directory);
+        return Directory.Exists(directory);
+    }
+
     private async Task<CodexThreadBinding> CompleteNativeThreadReplacementAsync(MigrationBoundary boundary,
         CancellationToken cancellationToken)
     {
@@ -250,6 +333,9 @@ public sealed partial class CodexAppServerMultiplexer
             throw new CodexMultiplexerException("The selected connection pair has no verified same-thread replacement path.");
         var thread = proposal.ThreadId;
         var original = boundary.Source;
+        var sourceEntry = boundary.SourceEntry ?? throw new InvalidOperationException("Native replacement requires an authorized source.");
+        var sourceRevision = boundary.SourceRevision ?? throw new InvalidOperationException("Native replacement requires a source revision.");
+        var sourceWriter = boundary.SourceWriter ?? throw new InvalidOperationException("Native replacement requires a source writer.");
         if ((original is not null && (original.SnapshotSubscriptions() is not [var only] || only != thread ||
                 !original.CanRetire || original.HasThreadWork(thread))) ||
             boundary.Target.IsSubscribed(thread) || boundary.Target.HasThreadWork(thread))
@@ -262,8 +348,8 @@ public sealed partial class CodexAppServerMultiplexer
         var detach = new Worker.MigrationAdmission(thread, subscribe: false);
         var attach = new Worker.MigrationAdmission(thread, subscribe: true);
         var detached = new JsonObject { ["threadId"] = thread.ToString("D") };
-        var intent = _bindings.BeginNativeReplacement(thread, boundary.SourceBinding, boundary.SourceRevision,
-            boundary.Target.Revision, boundary.SourceWriter, boundary.WriterLease, sourceAlreadyReleased: original is null);
+        var intent = _bindings.BeginNativeReplacement(thread, boundary.SourceBinding, sourceRevision,
+            boundary.Target.Revision, sourceWriter, boundary.WriterLease, sourceAlreadyReleased: original is null);
         var phase = "source detachment";
         CodexThreadBinding published;
         try
@@ -272,7 +358,7 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 await original.SendMigrationControlAsync(detach, detached, cancellationToken).ConfigureAwait(false);
                 phase = "source process exit";
-                await RetireReplacementWorkerAsync(boundary.SourceEntry, original, thread, cancellationToken).ConfigureAwait(false);
+                await RetireReplacementWorkerAsync(sourceEntry, original, thread, cancellationToken).ConfigureAwait(false);
             }
 
             phase = "target resume";
@@ -332,8 +418,8 @@ public sealed partial class CodexAppServerMultiplexer
 
                 if (original is not null && detach.State is Worker.MigrationRequestState.Confirmed or Worker.MigrationRequestState.AwaitingResponse)
                 {
-                    await RetireReplacementWorkerAsync(boundary.SourceEntry, original, thread, rollback.Token).ConfigureAwait(false);
-                    var restored = await GetWorkerAsync(boundary.SourceEntry, rollback.Token).ConfigureAwait(false);
+                    await RetireReplacementWorkerAsync(sourceEntry, original, thread, rollback.Token).ConfigureAwait(false);
+                    var restored = await GetWorkerAsync(sourceEntry, rollback.Token).ConfigureAwait(false);
                     restored.Scope.RecordSelection(thread, boundary.SourceSelection);
                     intent = _bindings.ArmReplacementRollback(intent, restored.WriterIdentity, boundary.WriterLease);
                     await EnsureSubscribedAsync(restored, thread, rollback.Token, restoringReplacement: true).ConfigureAwait(false);
@@ -536,19 +622,19 @@ public sealed partial class CodexAppServerMultiplexer
 
     private sealed record StoredMigrationThread(string Cwd, string LastTurnId, string RolloutPath, JsonElement Thread, JsonElement Goal);
 
-    private sealed class MigrationBoundary(CodexThreadMigrationProposal proposal, ProfileEntry sourceEntry,
+    private sealed class MigrationBoundary(CodexThreadMigrationProposal proposal, ProfileEntry? sourceEntry,
         ProfileEntry targetEntry, Worker? source, Worker target, string cwd, IDisposable writer,
-        CodexThreadBinding sourceBinding, CodexProfileRevision sourceRevision, CodexThreadWriterIdentity sourceWriter,
+        CodexThreadBinding sourceBinding, CodexProfileRevision? sourceRevision, CodexThreadWriterIdentity? sourceWriter,
         CodexDesktopThreadScope.ModelSelection sourceSelection,
         JsonElement sourceThread, JsonElement sourceGoal) : IDisposable
     {
         private IDisposable? _writer = writer;
         public CodexThreadMigrationProposal Proposal { get; } = proposal;
-        public ProfileEntry SourceEntry { get; } = sourceEntry;
+        public ProfileEntry? SourceEntry { get; } = sourceEntry;
         public ProfileEntry TargetEntry { get; } = targetEntry;
         public Worker? Source { get; } = source;
-        public CodexProfileRevision SourceRevision { get; } = sourceRevision;
-        public CodexThreadWriterIdentity SourceWriter { get; } = sourceWriter;
+        public CodexProfileRevision? SourceRevision { get; } = sourceRevision;
+        public CodexThreadWriterIdentity? SourceWriter { get; } = sourceWriter;
         public Worker Target { get; } = target;
         public string Cwd { get; } = cwd;
         public CodexThreadBinding SourceBinding { get; } = sourceBinding;

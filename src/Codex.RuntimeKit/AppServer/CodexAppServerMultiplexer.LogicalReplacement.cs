@@ -303,6 +303,7 @@ public sealed partial class CodexAppServerMultiplexer
     {
         var read = await ReadStoredMigrationThreadAsync(control, destination, boundary.Target.ProviderId, token).ConfigureAwait(false);
         if (!HasForkMarker(read.Thread, intent) ||
+            !CodexProfileRevisionStore.PathEquals(read.Cwd, boundary.Cwd) ||
             FindTurnsMismatch(boundary.SourceThread, read.Thread) is not null ||
             new[] { "name", "title", "projectId", "runtimeWorkspaceRoots", "section" }.Any(name =>
                 !SameOptionalValue(Property(boundary.SourceThread, name), Property(read.Thread, name))))
@@ -487,8 +488,15 @@ public sealed partial class CodexAppServerMultiplexer
         if (_bindings.ReadLogicalThread(thread)?.Pending != pending)
             throw new CodexMultiplexerException("The pending chat replacement changed. Read it again before retrying.", true);
         var sourceBinding = _bindings.Find(pending.SourceNativeId) ?? throw new InvalidDataException("The migration source binding is missing.");
-        var source = GetProfile(sourceBinding.ProfileId);
         var target = GetProfile(pending.TargetProfileId);
+        if (_workspace.UsesMainHistory && sourceBinding.ProfileId == UnboundMainThreadOwner)
+        {
+            await target.Gate.WaitAsync(token).ConfigureAwait(false);
+            try { await RecoverWithEntryAsync(target).ConfigureAwait(false); }
+            finally { target.Gate.Release(); }
+            return;
+        }
+        var source = GetProfile(sourceBinding.ProfileId);
         var (first, second) = source.Id.CompareTo(target.Id) < 0 ? (source, target) : (target, source);
         await first.Gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -496,23 +504,27 @@ public sealed partial class CodexAppServerMultiplexer
             await second.Gate.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                var entry = IsProfileEnabled(source.Id) ? source : target;
-                RequireEnabled(entry.Id);
-                await entry.PrepareAsync(token).ConfigureAwait(false);
-                var worker = await GetWorkerAsync(entry, token).ConfigureAwait(false);
-                using var control = await CodexVerifiedNativeWorker.OpenControlAsync(worker.Native, token).ConfigureAwait(false);
-                if (pending.Committed)
-                {
-                    if (_bindings.Find(pending.DestinationId!.Value)?.ProfileId != target.Id ||
-                        !await VerifyLogicalArchiveAsync(control, pending.SourceNativeId, archived: true, token).ConfigureAwait(false))
-                        throw new CodexMultiplexerException("The committed chat could not be verified for recovery.", true);
-                    _bindings.FinishLogicalReplacement(pending, writer);
-                }
-                else
-                    await RollBackLogicalReplacementAsync(pending, control, control, target.Worker, writer, token).ConfigureAwait(false);
+                await RecoverWithEntryAsync(IsProfileEnabled(source.Id) ? source : target).ConfigureAwait(false);
             }
             finally { second.Gate.Release(); }
         }
         finally { first.Gate.Release(); }
+
+        async Task RecoverWithEntryAsync(ProfileEntry entry)
+        {
+            RequireEnabled(entry.Id);
+            await entry.PrepareAsync(token).ConfigureAwait(false);
+            var worker = await GetWorkerAsync(entry, token).ConfigureAwait(false);
+            using var control = await CodexVerifiedNativeWorker.OpenControlAsync(worker.Native, token).ConfigureAwait(false);
+            if (pending.Committed)
+            {
+                if (_bindings.Find(pending.DestinationId!.Value)?.ProfileId != target.Id ||
+                    !await VerifyLogicalArchiveAsync(control, pending.SourceNativeId, archived: true, token).ConfigureAwait(false))
+                    throw new CodexMultiplexerException("The committed chat could not be verified for recovery.", true);
+                _bindings.FinishLogicalReplacement(pending, writer);
+            }
+            else
+                await RollBackLogicalReplacementAsync(pending, control, control, target.Worker, writer, token).ConfigureAwait(false);
+        }
     }
 }

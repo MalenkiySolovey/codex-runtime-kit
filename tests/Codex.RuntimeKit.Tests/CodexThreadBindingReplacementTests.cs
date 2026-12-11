@@ -9,6 +9,59 @@ namespace Codex.RuntimeKit.Tests;
 public sealed class CodexThreadBindingReplacementTests
 {
     [Fact]
+    public void MainWorkspaceSharesNativeRolloutsAndSqliteWithoutExposingNativeAuth()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var directory = new TemporaryDirectory();
+        var primary = Path.Combine(directory.Path, "primary");
+        var managed = Path.Combine(directory.Path, "managed");
+        Directory.CreateDirectory(primary);
+        File.WriteAllText(Path.Combine(primary, "auth.json"), "{}");
+
+        var workspace = new CodexManagedWorkspace(managed, primary, primary);
+        try
+        {
+            workspace.ValidateCredentialStorage();
+            Assert.Equal(primary, workspace.SqliteHome);
+            Assert.False(File.Exists(Path.Combine(workspace.RootDirectory, "auth.json")));
+            var saved = Path.Combine(primary, "sessions", "rollout.jsonl");
+            var alias = Path.Combine(workspace.SessionsDirectory, "rollout.jsonl");
+            File.WriteAllText(saved, "synthetic history");
+            Assert.Equal("synthetic history", File.ReadAllText(alias));
+            Assert.Equal(saved, workspace.ResolveRolloutPath(alias));
+            Assert.Equal(saved, workspace.ResolveRolloutPath(saved));
+            Assert.Throws<InvalidDataException>(() => workspace.ResolveRolloutPath(Path.Combine(primary, "outside.jsonl")));
+
+            var archive = Path.Combine(workspace.ArchivedSessionsDirectory, "rollout.jsonl");
+            File.Move(alias, archive);
+            Assert.Equal("synthetic history", File.ReadAllText(Path.Combine(primary, "archived_sessions", "rollout.jsonl")));
+            Assert.Equal("{}", File.ReadAllText(Path.Combine(primary, "auth.json")));
+        }
+        finally
+        {
+            Directory.Delete(workspace.SessionsDirectory);
+            Directory.Delete(workspace.ArchivedSessionsDirectory);
+            Directory.Delete(workspace.NativeWriterLocksDirectory);
+        }
+    }
+
+    [Fact]
+    public void MainWorkspaceRejectsAnExistingUnownedConversationDirectory()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var directory = new TemporaryDirectory();
+        var primary = Path.Combine(directory.Path, "primary");
+        var managed = Path.Combine(directory.Path, "managed");
+        Directory.CreateDirectory(primary);
+        var unowned = Path.Combine(managed, "sessions");
+        Directory.CreateDirectory(unowned);
+        File.WriteAllText(Path.Combine(unowned, "unowned.jsonl"), "original data");
+
+        Assert.Throws<InvalidDataException>(() => new CodexManagedWorkspace(managed, primary, primary));
+        Assert.Equal("original data", File.ReadAllText(Path.Combine(unowned, "unowned.jsonl")));
+    }
+
+    [Fact]
     public void NativeReplacementAdvancesGenerationAndUsesTargetAuthorizationMetadata()
     {
         using var directory = new TemporaryDirectory();

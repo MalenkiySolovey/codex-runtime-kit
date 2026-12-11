@@ -14,6 +14,7 @@ public sealed record CodexProcessLaunchOptions(
     int? DesktopSupervisorProcessId = null)
 {
     public CodexManagedDesktopBackend? ManagedBackend { get; init; }
+    public string? DesktopUserDataDirectory { get; init; }
 }
 
 /// <summary>Starts the selected Codex executable in a caller-owned runtime home.</summary>
@@ -51,8 +52,15 @@ public static class CodexProcessLauncher
         }
 
         if (apiKeyVariable is not null) startInfo.Environment.Remove(apiKeyVariable);
-        CodexDesktopManagedLauncher.ConfigureProfileStart(startInfo,
-            desktopInstallation is null ? null : Path.Combine(codexHome, "user-data"), enableLoopbackDebugging);
+        var desktopProfile = desktopInstallation is null ? null :
+            options.DesktopUserDataDirectory ?? Path.Combine(codexHome, "user-data");
+        if (options.DesktopUserDataDirectory is { } explicitDesktopProfile)
+        {
+            if (desktopInstallation is null)
+                throw new ArgumentException("Desktop user data requires a Desktop launch.", nameof(options));
+            CodexProfileFiles.ValidateLocalPath(explicitDesktopProfile);
+        }
+        CodexDesktopManagedLauncher.ConfigureProfileStart(startInfo, desktopProfile, enableLoopbackDebugging);
         if (options.ManagedBackend is { } backend)
         {
             if (desktopInstallation is null) throw new ArgumentException("A managed Desktop backend requires a Desktop launch.", nameof(options));

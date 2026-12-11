@@ -21,14 +21,24 @@ public sealed record CodexTurnBinding(CodexThreadBinding Thread, CodexProfileRev
 /// <summary>Shared paths used by native Codex, plus the managed metadata and writer coordination beside them.</summary>
 public sealed class CodexManagedWorkspace
 {
+    private readonly CodexMainConversationStorage? _mainHistory;
+
     public CodexManagedWorkspace(string rootDirectory)
     {
         CodexProfileFiles.ValidateLocalPath(rootDirectory);
         RootDirectory = Path.GetFullPath(rootDirectory);
     }
 
+    public CodexManagedWorkspace(string rootDirectory, string mainCodexHome, string mainSqliteHome)
+        : this(rootDirectory)
+    {
+        _mainHistory = new(mainCodexHome, mainSqliteHome);
+        _mainHistory.Prepare(RootDirectory);
+    }
+
     public string RootDirectory { get; }
-    public string SqliteHome => RootDirectory;
+    public string SqliteHome => _mainHistory?.SqliteHome ?? RootDirectory;
+    internal bool UsesMainHistory => _mainHistory is not null;
     public string SessionsDirectory => Path.Combine(RootDirectory, "sessions");
     public string ArchivedSessionsDirectory => Path.Combine(RootDirectory, "archived_sessions");
     public string SessionIndexPath => Path.Combine(RootDirectory, "session_index.jsonl");
@@ -49,18 +59,27 @@ public sealed class CodexManagedWorkspace
         if (OperatingSystem.IsWindows() && nativePath.StartsWith(@"\\?\", StringComparison.Ordinal))
             nativePath = nativePath[4..];
 
-        CodexProfileFiles.ValidateLocalPath(nativePath);
         var path = Path.GetFullPath(nativePath);
         var root = archived ? ArchivedSessionsDirectory : SessionsDirectory;
         var relative = Path.GetRelativePath(root, path);
-        if (Path.IsPathRooted(relative) || relative is "." or ".." ||
-            relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
-            !string.Equals(Path.GetExtension(relative), ".jsonl", StringComparison.OrdinalIgnoreCase))
+        if (_mainHistory is { } history)
         {
-            throw new InvalidDataException("The native rollout is outside the selected workspace.");
+            history.Validate(RootDirectory);
+            var nativeRoot = history.SessionsPath(archived);
+            if (!IsRolloutRelativePath(relative)) relative = Path.GetRelativePath(nativeRoot, path);
+            if (IsRolloutRelativePath(relative)) path = Path.Combine(nativeRoot, relative);
         }
 
+        if (!IsRolloutRelativePath(relative))
+            throw new InvalidDataException("The native rollout is outside the selected workspace.");
+
+        CodexProfileFiles.ValidateLocalPath(path);
         return path;
+
+        static bool IsRolloutRelativePath(string relative) =>
+            !Path.IsPathRooted(relative) && relative is not ("." or "..") &&
+            !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) &&
+            string.Equals(Path.GetExtension(relative), ".jsonl", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Prepares one caller-owned worker against this workspace's canonical native paths.</summary>
@@ -85,11 +104,14 @@ public sealed class CodexManagedWorkspace
 
         bool IsInside(string path) => !Path.IsPathRooted(path) && path != ".." && !path.StartsWith(upward, StringComparison.Ordinal);
 
-        foreach (var path in new[] { SessionsDirectory, ArchivedSessionsDirectory, SessionIndexPath, HistoryPath, NativeWriterLocksDirectory,
-                     RulesDirectory, SkillsDirectory, PluginsDirectory, Path.Combine(RootDirectory, "config.toml") })
+        if (_mainHistory is null)
         {
-            CodexProfileFiles.ValidateLocalPath(path);
+            foreach (var path in new[] { SessionsDirectory, ArchivedSessionsDirectory, NativeWriterLocksDirectory })
+                CodexProfileFiles.ValidateLocalPath(path);
         }
+        foreach (var path in new[] { SessionIndexPath, HistoryPath, RulesDirectory, SkillsDirectory, PluginsDirectory,
+                     Path.Combine(RootDirectory, "config.toml") })
+            CodexProfileFiles.ValidateLocalPath(path);
 
         ValidateCredentialStorage();
 
@@ -115,6 +137,7 @@ public sealed class CodexManagedWorkspace
 
     internal void ValidateCredentialStorage()
     {
+        _mainHistory?.Validate(RootDirectory);
         foreach (var path in new[] { CodexRuntimeAuthFile.GetPath(RootDirectory), Path.Combine(RootDirectory, ".credentials.json") })
         {
             CodexProfileFiles.ValidateLocalPath(path);
