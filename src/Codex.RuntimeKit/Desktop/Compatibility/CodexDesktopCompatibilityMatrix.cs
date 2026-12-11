@@ -21,6 +21,7 @@ internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string 
     private static readonly Version NovemberStore = new(26, 1123, 13983, 0);
     private static readonly Version DecemberStore = new(26, 1201, 5006, 0);
     private static readonly Version DecemberScopeRegistryStore = new(26, 1209, 2433, 0);
+    private static readonly Version DecemberStableStore = new(26, 1209, 2770, 0);
     private static readonly CodexManagedDesktopRecipe BaselineRecipe = new(
         CodexMultiplexerProtocol.NativeVersion, "2A1EC3F1DD463FD30224BE4C0C67D3FE83D3D863A3D7539CCAD366952436D2AA",
         "C524092E7DF40F372081771FE2AFE1B2FDF4920C6DF014C5432B4517A5330BA0", "/assets/348410.f0081c7d18.js");
@@ -38,13 +39,19 @@ internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string 
         "EAD6CCB138CBE9A7146CD69323EB8A3CEF3B51784D45E708F7517FDE2084F3E9", "/assets/348410.b9b1b0bef0.js",
         "3A50FE0FAFB1E32B7A402DC33D60F5A629500AE7D3E898298FEC7018102C2ED2", HasBrowserToolConfig: true,
         HasComposerFeatureConfig: true, UsesComposerScopeRegistry: true);
+    private static readonly CodexManagedDesktopRecipe DecemberStableStoreRecipe = new(
+        "0.177.1", "C30054E1E11E6362F1F4F30AE50B0100CFC37FC5C5FF47A81BA541532FBBD8EF",
+        "69C846B9720DB5BACFEC65E7A2E85171AC2B972BFEC9977C1FC5CCF693EC69F6", "/assets/348410.c259594015.js",
+        "6DBC1C26CDF43AB72D04519807F1935386AB509BDDED4FA2F56B72831CCD03EE", HasBrowserToolConfig: true,
+        HasComposerFeatureConfig: true, UsesComposerScopeRegistry: true);
 
     internal static CodexManagedDesktopRecipe? For(Version? desktopVersion)
     {
         if (desktopVersion == Baseline) return BaselineRecipe;
         if (desktopVersion == NovemberStore) return NovemberStoreRecipe;
         if (desktopVersion == DecemberStore) return DecemberStoreRecipe;
-        return desktopVersion == DecemberScopeRegistryStore ? DecemberScopeRegistryStoreRecipe : null;
+        if (desktopVersion == DecemberScopeRegistryStore) return DecemberScopeRegistryStoreRecipe;
+        return desktopVersion == DecemberStableStore ? DecemberStableStoreRecipe : null;
     }
 
     internal static string RendererArchiveName(Version desktopVersion) =>

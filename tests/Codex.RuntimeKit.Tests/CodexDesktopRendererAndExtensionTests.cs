@@ -120,6 +120,17 @@ public sealed class CodexDesktopRendererAndExtensionTests
         Assert.Equal(CodexDesktopRendererSelectionState.InvalidTarget, nonLoopback.State);
     }
 
+    [Theory]
+    [InlineData("app://-/index.html?restoreLastRoute=1", CodexDesktopRendererSelectionState.Selected)]
+    [InlineData("app://-/index.html?restoreLastRoute=2", CodexDesktopRendererSelectionState.NotFound)]
+    [InlineData("app://-/index.html?restoreLastRoute=1&host=remote", CodexDesktopRendererSelectionState.NotFound)]
+    [InlineData("app://other/index.html?restoreLastRoute=1", CodexDesktopRendererSelectionState.NotFound)]
+    public void RendererSelection_AcceptsOnlyTheNativeRestoreRoute(string url, CodexDesktopRendererSelectionState expected)
+    {
+        var restored = Target("page-1", url, "ws://127.0.0.1:53123/devtools/page/page-1");
+        Assert.Equal(expected, CodexDesktopRendererVerifier.SelectMainRenderer([restored], 53123).State);
+    }
+
     [Fact]
     public void RendererSemanticProbe_FailsClosedWhenAnyIndependentSignalIsMissing()
     {

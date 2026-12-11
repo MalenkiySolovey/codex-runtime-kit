@@ -8,6 +8,8 @@
   const runtimeEntry = /* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null;
   const usesScopeRegistry = /* CODEX_MANAGED_PROFILES_SCOPE_REGISTRY */ false;
   const draftPrefix = 'client-new-thread:';
+  const isWorkPage = () => location.href === 'app://-/index.html' ||
+    location.href === 'app://-/index.html?restoreLastRoute=1';
   const nativeDraftId = value => typeof value === 'string' && value.startsWith(draftPrefix) &&
     guid.test(value.slice(draftPrefix.length)) ? value.slice(draftPrefix.length).toLowerCase() : null;
   const visible = node => {
@@ -471,7 +473,7 @@
 
   function mount() {
     schedule = 0;
-    if (disposed || !state || location.href !== 'app://-/index.html') return;
+    if (disposed || !state || !isWorkPage()) return;
     const profile = readFooter();
     const view = readComposer();
     if (currentView?.key !== view?.key || currentView?.threadId !== view?.threadId) {
@@ -565,7 +567,7 @@
 
   return {
     consume() {
-      if (disposed || location.href !== 'app://-/index.html') return null;
+      if (disposed || !isWorkPage()) return null;
       mount();
       const request = action;
       action = null;

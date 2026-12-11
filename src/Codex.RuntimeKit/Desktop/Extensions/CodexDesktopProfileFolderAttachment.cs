@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Desktop.DebugTransport;
+using Codex.RuntimeKit.Desktop.Renderer;
 
 namespace Codex.RuntimeKit.Desktop.Extensions;
 
@@ -11,9 +12,9 @@ public sealed class CodexDesktopProfileFolderAttachment
     private const string ScriptHash = "01DDA8C2D674569B4A5F2A0EDF04780F1CB26D154B27BF8E6EA205AB81C2B3E5";
     private const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopProfileFolder.js";
     private static readonly Version VerifiedVersion = new(26, 1120, 6357, 0);
-    private const string ConsumeFolderRequest = """
+    private const string ConsumeFolderRequest = $$"""
         (() => {
-            if (location.href !== 'app://-/index.html') return false;
+            if (!{{CodexDesktopRendererVerifier.IsMainLocationExpression}}) return false;
             const buttons = document.querySelectorAll('[data-ccc-open-profile-folder][data-open-request="1"]');
             if (buttons.length !== 1) return false;
             buttons[0].removeAttribute('data-open-request');

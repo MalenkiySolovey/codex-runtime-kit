@@ -11,7 +11,7 @@ public static class CodexDesktopParentLifetime
     private const string WebviewProcessIdVariable = "CODEX_ELECTRON_DEV_WEBVIEW_PID";
     private static readonly HashSet<Version> VerifiedVersions =
         [new(26, 1117, 4957, 0), new(26, 1120, 6357, 0), new(26, 1123, 12889, 0), new(26, 1123, 13983, 0),
-         new(26, 1201, 5006, 0), new(26, 1209, 2433, 0)];
+         new(26, 1201, 5006, 0), new(26, 1209, 2433, 0), new(26, 1209, 2770, 0)];
 
     /// <summary>Checks a previously verified installation against the tested Desktop build.</summary>
     public static bool IsSupported(CodexDesktopInstallation installation) =>

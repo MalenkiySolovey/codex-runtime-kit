@@ -17,7 +17,8 @@ const draftPrefix = 'client-new-thread:';
 const startField = 'codex_runtime_kit.draft_start';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConnectionPicker = true, useScopeRegistry = false } = {}) {
+function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConnectionPicker = true, useScopeRegistry = false,
+  rendererUrl = 'app://-/index.html' } = {}) {
   let focused;
   function element(tag) {
     const listeners = new Map();
@@ -124,7 +125,7 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
       throw new Error(`Unexpected native module: ${module}`);
     } };
   };
-  const extension = runInNewContext(source, { document, loadNativeModules, location: { href: 'app://-/index.html' },
+  const extension = runInNewContext(source, { document, loadNativeModules, location: { href: rendererUrl },
     window: { electronBridge: { sendMessageFromView() {} }, dispatchEvent: event => {
       if (event.type === 'ccc-managed-api-usage-scope') usageChanges.push(usageScope());
     } }, crypto: { randomUUID }, Event, Map, Option,
@@ -461,7 +462,8 @@ test('a delayed native opening uses only its own one-time grant after navigation
 
 test('the Store scope registry binds a normal draft without exposing the global picker', async () => {
   const { manager, original, requests } = nativeManager();
-  const view = setup('en', { initialDraft: firstDraft, manager, useScopeRegistry: true, showGlobalConnectionPicker: false });
+  const view = setup('en', { initialDraft: firstDraft, manager, useScopeRegistry: true, showGlobalConnectionPicker: false,
+    rendererUrl: 'app://-/index.html?restoreLastRoute=1' });
   view.update({ ...draftState(firstDraft, firstTicket), defaultId: first, defaultLabel: 'A' });
   await flush();
   assert.equal(view.button(view.footerRow, 'Default: A'), undefined);

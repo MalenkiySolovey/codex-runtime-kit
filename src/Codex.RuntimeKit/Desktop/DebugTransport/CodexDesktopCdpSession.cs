@@ -213,8 +213,9 @@ public sealed class CodexDesktopDebugTransport
               const visible = e => { const r=e.getBoundingClientRect(),s=getComputedStyle(e); return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'; };
               const controls=[...document.querySelectorAll('button,[role=tab],[role=combobox]')].filter(visible);
               const codex=controls.some(e=>/codex/i.test([e.getAttribute('aria-label'),e.getAttribute('title'),e.getAttribute('data-testid')].filter(Boolean).join(' ')));
-              const profileToolbar = location.href === 'app://-/index.html' && ({{NativeProfileToolbarExpression}});
-              return { isOfficialAppScheme: location.protocol==='app:', hasMainContent: !!document.querySelector('main'), hasComposer: !!document.querySelector('[data-testid*=composer],[contenteditable=true],textarea'), hasCodexModeLabel: codex, hasProfileFolderToolbar: profileToolbar };
+              const workPage = {{CodexDesktopRendererVerifier.IsMainLocationExpression}};
+              const profileToolbar = workPage && ({{NativeProfileToolbarExpression}});
+              return { isOfficialAppScheme: workPage, hasMainContent: !!document.querySelector('main'), hasComposer: !!document.querySelector('[data-testid*=composer],[contenteditable=true],textarea'), hasCodexModeLabel: codex, hasProfileFolderToolbar: profileToolbar };
             })()
             """;
     }

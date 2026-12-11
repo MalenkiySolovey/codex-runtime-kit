@@ -6,6 +6,7 @@ using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Desktop.Compatibility;
 using Codex.RuntimeKit.Desktop.DebugTransport;
 using Codex.RuntimeKit.Desktop.Discovery;
+using Codex.RuntimeKit.Desktop.Renderer;
 using static Codex.RuntimeKit.AppServer.CodexMultiplexerProtocol;
 
 namespace Codex.RuntimeKit.Desktop.Extensions;
@@ -19,12 +20,12 @@ public sealed class CodexDesktopManagedProfileAttachment
     private const string ExtensionId = "ccc.managed-profiles";
     private const string RuntimeEntrySlot = "/* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null";
     private const string ScopeRegistrySlot = "/* CODEX_MANAGED_PROFILES_SCOPE_REGISTRY */ false";
-    internal const string TemplateSha256 = "B1B3FFA7C85F54CC5ABD97F4A1F06435D9F8A1710DED4C517FB36C5B47AA5BE3";
+    internal const string TemplateSha256 = "1246D265E5C9DFD68FB18E4BF7CD3FC17B910DA71C667225CBFA7DCB12DE5103";
     internal const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopManagedProfiles.js";
     private const string ActionUnavailable = "The selected profile action is unavailable.";
     private const int PageSize = 32;
-    private const string ReadInteraction = """
-        (() => location.href === 'app://-/index.html' ?
+    private const string ReadInteraction = $$"""
+        (() => {{CodexDesktopRendererVerifier.IsMainLocationExpression}} ?
             window.__CODEX_RUNTIME_KIT_EXTENSIONS__?.['ccc.managed-profiles']?.consume?.() ?? null : null)()
         """;
 

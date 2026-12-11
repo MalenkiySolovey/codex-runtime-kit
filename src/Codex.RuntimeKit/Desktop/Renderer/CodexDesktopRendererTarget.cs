@@ -36,6 +36,9 @@ public sealed record CodexDesktopRendererSignals(
 public static class CodexDesktopRendererVerifier
 {
     private const string MainRendererUrl = "app://-/index.html";
+    private const string RestoreMainRendererUrl = MainRendererUrl + "?restoreLastRoute=1";
+    internal const string IsMainLocationExpression = "(location.href === '" + MainRendererUrl +
+        "' || location.href === '" + RestoreMainRendererUrl + "')";
 
     public static CodexDesktopRendererSelection SelectMainRenderer(
         IReadOnlyList<CodexDesktopRendererTarget> targets,
@@ -72,7 +75,7 @@ public static class CodexDesktopRendererVerifier
 
     private static bool IsMainRenderer(CodexDesktopRendererTarget target) =>
         string.Equals(target.Type, "page", StringComparison.Ordinal) &&
-        string.Equals(target.Url, MainRendererUrl, StringComparison.Ordinal);
+        target.Url is MainRendererUrl or RestoreMainRendererUrl;
 
     private static bool IsSafeTargetSocket(Uri uri, int expectedPort) =>
         string.Equals(uri.Scheme, "ws", StringComparison.Ordinal) &&

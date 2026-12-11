@@ -15,6 +15,7 @@ public sealed record CodexProcessLaunchOptions(
 {
     public CodexManagedDesktopBackend? ManagedBackend { get; init; }
     public string? DesktopUserDataDirectory { get; init; }
+    public bool UseRegisteredDesktopActivation { get; init; }
 }
 
 /// <summary>Starts the selected Codex executable in a caller-owned runtime home.</summary>
@@ -30,6 +31,11 @@ public static class CodexProcessLauncher
         if (desktopInstallation is not null &&
             !string.Equals(executable, desktopInstallation.ExecutablePath, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("The executable does not match the verified Desktop installation.", nameof(options));
+
+        var desktopAlias = options.UseRegisteredDesktopActivation
+            ? CodexDesktopRegisteredActivation.Resolve(desktopInstallation ??
+                throw new ArgumentException("Registered activation requires a Desktop launch.", nameof(options)))
+            : null;
 
         ValidateArguments(arguments);
         var apiKey = readApiKey?.Invoke();
@@ -106,6 +112,7 @@ public static class CodexProcessLauncher
         if (desktopInstallation is not null)
         {
             CodexDesktopParentLifetime.ConfigureLaunch(startInfo, desktopInstallation, desktopSupervisorProcessId);
+            if (desktopAlias is not null) startInfo.FileName = desktopAlias;
         }
 
         var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
@@ -115,6 +122,9 @@ public static class CodexProcessLauncher
             {
                 throw new InvalidOperationException($"Windows did not start {(desktopInstallation is not null ? "Codex Desktop" : "Codex CLI")}.");
             }
+
+            if (desktopAlias is not null && !CodexDesktopRegisteredActivation.IsExpectedProcess(process, desktopInstallation!))
+                throw new InvalidOperationException("The registered launch did not return the expected Codex Store process.");
 
             // The child process has its own copy of the environment block now. Do
             // not keep the plaintext key reachable through Process.StartInfo for

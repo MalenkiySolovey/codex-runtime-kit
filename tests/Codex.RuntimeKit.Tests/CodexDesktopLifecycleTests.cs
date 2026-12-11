@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Text;
 using Codex.RuntimeKit.Desktop.Compatibility;
 using Codex.RuntimeKit.Desktop.DebugTransport;
 using Codex.RuntimeKit.Desktop.Discovery;
@@ -15,6 +17,31 @@ public sealed class CodexDesktopLifecycleTests
         "OpenAI.Codex_2p2nqsd0c76g0",
         "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B",
         "App");
+
+    [Fact]
+    public void RegisteredActivation_RequiresAnExactStoreAlias()
+    {
+        using var temp = new TemporaryDirectory();
+        var installation = CreateInstallation(temp.Path);
+        var data = AliasFor(installation.ExecutablePath, installation.ApplicationUserModelId);
+        Assert.True(CodexDesktopRegisteredActivation.MatchesAlias(data, installation));
+        Assert.False(CodexDesktopRegisteredActivation.MatchesAlias(data.AsSpan(0, data.Length - 2), installation));
+        Assert.False(CodexDesktopRegisteredActivation.MatchesAlias(
+            AliasFor(Path.Combine(temp.Path, "unrelated.exe"), installation.ApplicationUserModelId), installation));
+        Assert.False(CodexDesktopRegisteredActivation.MatchesAlias(
+            AliasFor(installation.ExecutablePath, installation.PackageFamilyName + "!Other"), installation));
+
+        byte[] AliasFor(string executable, string application)
+        {
+            var fields = Encoding.Unicode.GetBytes($"{installation.PackageFamilyName}\0{application}\0{executable}\00\0");
+            var buffer = new byte[12 + fields.Length];
+            BinaryPrimitives.WriteUInt32LittleEndian(buffer, 0x8000001B);
+            BinaryPrimitives.WriteUInt16LittleEndian(buffer.AsSpan(4), (ushort)(buffer.Length - 8));
+            BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(8), 3);
+            fields.CopyTo(buffer, 12);
+            return buffer;
+        }
+    }
 
     [Fact]
     public async Task ManagedLaunch_RequiresConsentBeforeInspectingOrStarting()

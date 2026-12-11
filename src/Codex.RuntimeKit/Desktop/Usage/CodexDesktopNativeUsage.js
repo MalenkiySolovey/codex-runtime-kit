@@ -223,7 +223,8 @@
 
   const render = () => {
     clearChangedScope();
-    if (disposed || !components || !current || location.href !== "app://-/index.html") return;
+    const isWorkPage = location.href === "app://-/index.html" || location.href === "app://-/index.html?restoreLastRoute=1";
+    if (disposed || !components || !current || !isWorkPage) return;
     const profile = findProfileAnchor();
     if (!profile || document.querySelector("[data-ambient-usage-label]")) {
       removeSurface();

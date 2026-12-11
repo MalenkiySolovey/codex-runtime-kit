@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Codex.RuntimeKit.Desktop.DebugTransport;
+using Codex.RuntimeKit.Desktop.Renderer;
 
 namespace Codex.RuntimeKit.Desktop.Extensions;
 
@@ -234,7 +235,7 @@ public sealed class CodexDesktopExtensionHost
             return new(CodexDesktopExtensionResultState.Rejected, "desktop.extension.payload-too-large");
         }
 
-        var expression = $"(() => {{ if (location.href !== 'app://-/index.html') return false; const update = window.__CODEX_RUNTIME_KIT_EXTENSIONS__?.[{JsonSerializer.Serialize(extensionId)}]?.update; if (typeof update !== 'function') return false; update({serializedPayload}); return true; }})()";
+        var expression = $"(() => {{ if (!{CodexDesktopRendererVerifier.IsMainLocationExpression}) return false; const update = window.__CODEX_RUNTIME_KIT_EXTENSIONS__?.[{JsonSerializer.Serialize(extensionId)}]?.update; if (typeof update !== 'function') return false; update({serializedPayload}); return true; }})()";
         var updated = await channel.EvaluateExtensionAsync(expression, cancellationToken).ConfigureAwait(false);
         if (!updated)
         {
@@ -326,7 +327,7 @@ public sealed class CodexDesktopExtensionHost
     {
         var id = JsonSerializer.Serialize(package.Id);
         var version = JsonSerializer.Serialize(package.Version.ToString());
-        return $"(() => {{ if (location.href !== 'app://-/index.html') return false; const g = window.__CODEX_RUNTIME_KIT_EXTENSIONS__ ||= Object.create(null); const id = {id}; delete (window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__ ||= Object.create(null))[id]; const version = {version}; const prior = g[id]; if (prior?.version === version) return true; prior?.cleanup?.(); const instance = ({package.JavaScript}); const cleanup = typeof instance === 'function' ? instance : instance?.cleanup; if (typeof cleanup !== 'function') return false; {ExtensionRecord(package)} return true; }})()";
+        return $"(() => {{ if (!{CodexDesktopRendererVerifier.IsMainLocationExpression}) return false; const g = window.__CODEX_RUNTIME_KIT_EXTENSIONS__ ||= Object.create(null); const id = {id}; delete (window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__ ||= Object.create(null))[id]; const version = {version}; const prior = g[id]; if (prior?.version === version) return true; prior?.cleanup?.(); const instance = ({package.JavaScript}); const cleanup = typeof instance === 'function' ? instance : instance?.cleanup; if (typeof cleanup !== 'function') return false; {ExtensionRecord(package)} return true; }})()";
     }
 
     private static string CreateDocumentScript(CodexDesktopExtensionPackage package, string? initialPayloadJson)
@@ -347,7 +348,7 @@ public sealed class CodexDesktopExtensionHost
               const initialPayload = {{initialPayload}};
               let attempts = 0;
               const run = () => {
-                if (location.href !== 'app://-/index.html' || window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__?.[id]) return;
+                if (!{{CodexDesktopRendererVerifier.IsMainLocationExpression}} || window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__?.[id]) return;
                 const ready = !!document.querySelector('main') &&
                   !!document.querySelector('[data-testid*=composer],[contenteditable=true],textarea') && ({{rendererSignal}});
                 if (!ready) {
@@ -378,7 +379,7 @@ public sealed class CodexDesktopExtensionHost
         (package.ProvidesInteraction ? " if (typeof instance?.consume === 'function') g[id].consume = instance.consume;" : string.Empty);
 
     private static string CreateRemoveExpression(string extensionId) =>
-        $"(() => {{ if (location.href !== 'app://-/index.html') return false; const g = window.__CODEX_RUNTIME_KIT_EXTENSIONS__; const id = {JsonSerializer.Serialize(extensionId)}; (window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__ ||= Object.create(null))[id] = true; const value = g?.[id]; if (!value) return false; try {{ value.cleanup?.(); }} finally {{ delete g[id]; }} return true; }})()";
+        $"(() => {{ if (!{CodexDesktopRendererVerifier.IsMainLocationExpression}) return false; const g = window.__CODEX_RUNTIME_KIT_EXTENSIONS__; const id = {JsonSerializer.Serialize(extensionId)}; (window.__CODEX_RUNTIME_KIT_DISABLED_EXTENSIONS__ ||= Object.create(null))[id] = true; const value = g?.[id]; if (!value) return false; try {{ value.cleanup?.(); }} finally {{ delete g[id]; }} return true; }})()";
 
     private async Task RollBackInstallAsync(string extensionId, ICodexDesktopExtensionChannel channel, string scriptId)
     {
