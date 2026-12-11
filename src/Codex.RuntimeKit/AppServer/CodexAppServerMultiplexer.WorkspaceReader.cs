@@ -60,7 +60,8 @@ public sealed partial class CodexAppServerMultiplexer
                 return !IsProfileEnabled(binding.ProfileId) &&
                     (!_profiles.TryGetValue(binding.ProfileId, out var entry) || Volatile.Read(ref entry.Worker)?.IsConnected != true);
             }
-            return explicitProfile is null && method == "thread/read" && (DefaultProfileId == Guid.Empty || _workspace.UsesMainHistory);
+            return explicitProfile is null && (_workspace.UsesMainHistory ||
+                method == "thread/read" && DefaultProfileId == Guid.Empty);
         }
         if (explicitProfile is not null || (accountDefault ?? DefaultProfileId) != Guid.Empty) return false;
         return method switch

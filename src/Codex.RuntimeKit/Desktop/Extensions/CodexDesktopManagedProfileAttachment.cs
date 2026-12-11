@@ -18,7 +18,8 @@ public sealed class CodexDesktopManagedProfileAttachment
 {
     private const string ExtensionId = "ccc.managed-profiles";
     private const string RuntimeEntrySlot = "/* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null";
-    internal const string TemplateSha256 = "DA9B3100868D06AF48054C4770A1652E97C89CDF5DE3B7E449A0C33AFB326CC9";
+    private const string ScopeRegistrySlot = "/* CODEX_MANAGED_PROFILES_SCOPE_REGISTRY */ false";
+    internal const string TemplateSha256 = "B1B3FFA7C85F54CC5ABD97F4A1F06435D9F8A1710DED4C517FB36C5B47AA5BE3";
     internal const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopManagedProfiles.js";
     private const string ActionUnavailable = "The selected profile action is unavailable.";
     private const int PageSize = 32;
@@ -46,9 +47,11 @@ public sealed class CodexDesktopManagedProfileAttachment
         using var reader = new StreamReader(resource);
         var template = (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).ReplaceLineEndings("\n");
         if (CodexDesktopExtensionHost.ComputeSha256(template) != TemplateSha256 ||
-            !template.Contains(RuntimeEntrySlot, StringComparison.Ordinal))
+            !template.Contains(RuntimeEntrySlot, StringComparison.Ordinal) ||
+            !template.Contains(ScopeRegistrySlot, StringComparison.Ordinal))
             return new(CodexDesktopExtensionResultState.Rejected, "desktop.managed-profiles.resource-unverified");
-        var source = template.Replace(RuntimeEntrySlot, JsonSerializer.Serialize(recipe.ManagedProfilesRuntimeEntry), StringComparison.Ordinal);
+        var source = template.Replace(RuntimeEntrySlot, JsonSerializer.Serialize(recipe.ManagedProfilesRuntimeEntry), StringComparison.Ordinal)
+            .Replace(ScopeRegistrySlot, JsonSerializer.Serialize(recipe.UsesComposerScopeRegistry), StringComparison.Ordinal);
         var package = new CodexDesktopExtensionPackage(
             ExtensionId, new(1, 4), installation.Version, installation.Version,
             CodexDesktopExtensionHost.ComputeSha256(source), source)

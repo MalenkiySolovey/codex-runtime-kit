@@ -6,6 +6,7 @@
   const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const draftStartField = 'codex_runtime_kit.draft_start';
   const runtimeEntry = /* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null;
+  const usesScopeRegistry = /* CODEX_MANAGED_PROFILES_SCOPE_REGISTRY */ false;
   const draftPrefix = 'client-new-thread:';
   const nativeDraftId = value => typeof value === 'string' && value.startsWith(draftPrefix) &&
     guid.test(value.slice(draftPrefix.length)) ? value.slice(draftPrefix.length).toLowerCase() : null;
@@ -53,13 +54,35 @@
         key[0] === 'models' && key[1] === 'list' && key[3] !== 'team')) }).catch(() => {});
   }
 
+  function findContext(root, context) {
+    if (context?.$$typeof !== Symbol.for('react.context')) return null;
+    for (let node = root, depth = 0; node && depth < 256; node = node.return) {
+      if (node.type === context) return node.memoizedProps?.value;
+    }
+    return null;
+  }
+
+  function readAppScope(require) {
+    if (!usesScopeRegistry) return require('bB0J').lv()?.scope;
+    // The verified Work renderer registers AppScope in the editor's React ancestry.
+    const editor = one('main [data-codex-composer][contenteditable=true]');
+    const root = fiber(editor);
+    const appScope = require('OWtl').u;
+    const { Rf: registry } = require('wcOc');
+    const contexts = findContext(root, registry);
+    const chain = contexts instanceof Map ? findContext(root, contexts.get(appScope.id)) : null;
+    if (!(chain instanceof Map) || !chain.has(appScope.id)) return null;
+    const { iP: findInstance, Q0: publicScope } = require('oRPZ');
+    return publicScope(findInstance(chain, appScope));
+  }
+
   function attachDraftManager() {
     if (!runtimeEntry || loadingDraftManager || draftManager && draftManager.forHost === managedForHost) return;
     // Only the verified archive reaches this extension. The normal Work submit crosses to the
     // native manager before thread/start and retains its native clientThreadId in these options.
     loadingDraftManager = import(runtimeEntry).then(({ __webpack_require__: require }) => {
       if (disposed || !state) return;
-      const scope = require('bB0J').lv()?.scope;
+      const scope = readAppScope(require);
       const manager = scope?.get(require('Dgwo').p);
       const descriptor = manager && Object.getOwnPropertyDescriptor(manager, 'forHost');
       if (!descriptor?.writable || typeof descriptor.value !== 'function' ||

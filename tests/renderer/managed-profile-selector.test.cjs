@@ -17,7 +17,7 @@ const draftPrefix = 'client-new-thread:';
 const startField = 'codex_runtime_kit.draft_start';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConnectionPicker = true } = {}) {
+function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConnectionPicker = true, useScopeRegistry = false } = {}) {
   let focused;
   function element(tag) {
     const listeners = new Map();
@@ -79,9 +79,16 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
   footerRow.append(nativeProfile);
   const editor = element('div');
   editor.closest = selector => selector === '[data-composer-footer-responsive]' ? bar : null;
+  const reactContext = () => ({ $$typeof: Symbol.for('react.context') });
+  const appScope = { id: Symbol('AppScope') };
+  const registry = reactContext();
+  const appProvider = reactContext();
+  const chain = new Map([[appScope.id, {}]]);
+  const contextAncestry = useScopeRegistry ? { type: appProvider, memoizedProps: { value: chain },
+    return: { type: registry, memoizedProps: { value: new Map([[appScope.id, appProvider]]) } } } : null;
   function setScope(threadId, draftId) {
     editor.__reactFiber$fixture = { memoizedProps: { conversationId: threadId, executionTargetHostId: 'local',
-      browserConversationId: draftId && draftPrefix + draftId }, return: { memoizedProps: { conversationId: threadId } } };
+      browserConversationId: draftId && draftPrefix + draftId }, return: { memoizedProps: { conversationId: threadId }, return: contextAncestry } };
   }
   setScope(initialDraft ? null : thread, initialDraft);
   const documentElement = element('html');
@@ -95,12 +102,24 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
   const entrySlot = '/* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null';
   assert.ok(script.includes(entrySlot) && script.includes('import(runtimeEntry)'), 'the verified native module loader must be exercised');
   const runtimeEntry = '/assets/348410.edd33fd3e8.js';
-  const source = script.replace(entrySlot, JSON.stringify(runtimeEntry)).replace('import(runtimeEntry)', 'loadNativeModules(runtimeEntry)');
+  const source = script.replace(entrySlot, JSON.stringify(runtimeEntry))
+    .replace('/* CODEX_MANAGED_PROFILES_SCOPE_REGISTRY */ false', JSON.stringify(useScopeRegistry))
+    .replace('import(runtimeEntry)', 'loadNativeModules(runtimeEntry)');
+  const scope = { get: () => manager, queryClient: queryClient ?? { resetQueries: async () => {} } };
   const loadNativeModules = async entry => {
     assert.equal(entry, runtimeEntry);
     return { __webpack_require__: module => {
-      if (module === 'bB0J') return { lv: () => ({ scope: { get: () => manager,
-        queryClient: queryClient ?? { resetQueries: async () => {} } } }) };
+      if (module === 'bB0J' && !useScopeRegistry) return { lv: () => ({ scope }) };
+      if (useScopeRegistry && module === 'OWtl') return { u: appScope };
+      if (useScopeRegistry && module === 'wcOc') return { Rf: registry };
+      if (useScopeRegistry && module === 'oRPZ') return {
+        iP: (value, token) => {
+          assert.equal(value, chain);
+          assert.equal(token, appScope);
+          return scope;
+        },
+        Q0: value => value,
+      };
       if (module === 'Dgwo') return { p: 'native-manager' };
       throw new Error(`Unexpected native module: ${module}`);
     } };
@@ -108,7 +127,7 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
   const extension = runInNewContext(source, { document, loadNativeModules, location: { href: 'app://-/index.html' },
     window: { electronBridge: { sendMessageFromView() {} }, dispatchEvent: event => {
       if (event.type === 'ccc-managed-api-usage-scope') usageChanges.push(usageScope());
-    } }, crypto: { randomUUID }, Event, Option,
+    } }, crypto: { randomUUID }, Event, Map, Option,
     getComputedStyle: () => ({ visibility: 'visible' }), requestAnimationFrame() {},
     MutationObserver: class { observe() {} disconnect() {} }, setTimeout() {}, clearTimeout() {} });
   const state = { viewKey: initialDraft ? 'draft-' + initialDraft.toLowerCase() : thread,
@@ -438,6 +457,19 @@ test('a delayed native opening uses only its own one-time grant after navigation
   client.startConversation({}, { clientThreadId: draftPrefix + secondDraft });
   assert.equal(requests[3].params.config[startField].ticket, secondTicket);
   view.cleanup();
+});
+
+test('the Store scope registry binds a normal draft without exposing the global picker', async () => {
+  const { manager, original, requests } = nativeManager();
+  const view = setup('en', { initialDraft: firstDraft, manager, useScopeRegistry: true, showGlobalConnectionPicker: false });
+  view.update({ ...draftState(firstDraft, firstTicket), defaultId: first, defaultLabel: 'A' });
+  await flush();
+  assert.equal(view.button(view.footerRow, 'Default: A'), undefined);
+  assert.equal(view.composer.disabled, false);
+  manager.forHost('local').startConversation({}, { clientThreadId: draftPrefix + firstDraft });
+  assert.equal(requests[0].params.config[startField].ticket, firstTicket);
+  view.cleanup();
+  assert.equal(manager.forHost, original);
 });
 
 test('a pending pin cannot use the previous grant and starts only after acknowledgement', async () => {
