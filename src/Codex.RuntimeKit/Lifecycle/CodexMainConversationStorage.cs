@@ -44,6 +44,7 @@ internal sealed class CodexMainConversationStorage
         if (Overlaps(workspace, _codexHome) || Overlaps(workspace, SqliteHome))
             throw new InvalidDataException("The managed worker home overlaps the main Codex conversation storage.");
 
+        Directory.CreateDirectory(workspace);
         foreach (var name in new[] { "sessions", "archived_sessions", "thread-writer-locks" })
         {
             var target = Path.Combine(_codexHome, name);

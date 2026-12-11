@@ -1061,6 +1061,30 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         Assert.Empty(fixture.Router.GetWorkers());
     }
 
+    [Fact]
+    public async Task MainWindowAdoptsAStoredNativeChatOnlyAfterAnExplicitConnectionChoice()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        await using var fixture = new MigrationFixture(targetApi: true, useMainStorage: true);
+        var original = await fixture.StartThreadAsync();
+        await fixture.RestartAsync();
+        File.Delete(Path.Combine(fixture.Workspace.BindingsDirectory, $"{original:D}.json"));
+        var before = (await fixture.CallAsync("thread/read", original)).GetProperty("thread");
+        Assert.Null(fixture.Router.FindThreadOwner(original));
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() => fixture.CallAsync("turn/start", original));
+
+        var adopted = await fixture.ReplaceAsync(original);
+
+        Assert.Equal(fixture.Target, adopted.ProfileId);
+        Assert.Equal(original, adopted.LogicalThreadId);
+        Assert.True(fixture.IsArchived(original));
+        Assert.Contains("thread/fork", fixture.Methods(fixture.Target));
+        Assert.DoesNotContain("turn/start", fixture.Methods(fixture.Target));
+        var after = (await fixture.CallAsync("thread/read", original)).GetProperty("thread");
+        Assert.Equal(original, after.GetProperty("id").GetGuid());
+        Assert.True(JsonElement.DeepEquals(before.GetProperty("turns"), after.GetProperty("turns")));
+    }
+
     private sealed class MigrationFixture : IAsyncDisposable
     {
         private readonly TemporaryDirectory _directory = new();
@@ -1077,7 +1101,7 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         private int _targetPreparations;
         private bool _sourceEnabled = true;
 
-        public MigrationFixture(bool sourceApi = false, bool targetApi = false)
+        public MigrationFixture(bool sourceApi = false, bool targetApi = false, bool useMainStorage = false)
         {
             Source = Guid.NewGuid();
             Target = Guid.NewGuid();
@@ -1086,7 +1110,8 @@ public sealed class CodexAppServerMultiplexerMigrationTests
             Directory.CreateDirectory(_project);
             Directory.CreateDirectory(_sessions);
 
-            Workspace = new(Path.Combine(_directory.Path, "native"));
+            var native = Path.Combine(_directory.Path, "native");
+            Workspace = useMainStorage ? new(Path.Combine(_directory.Path, "managed"), native, native) : new(native);
             Bindings = new(Workspace);
             _store = new(Path.Combine(_directory.Path, "revisions"),
                 Path.Combine(_directory.Path, "catalogs"), new TestConfigFileSystem());
@@ -1290,6 +1315,12 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         {
             await _router.DisposeAsync();
             _stop.Dispose();
+            if (Workspace.UsesMainHistory)
+            {
+                Directory.Delete(Workspace.SessionsDirectory);
+                Directory.Delete(Workspace.ArchivedSessionsDirectory);
+                Directory.Delete(Workspace.NativeWriterLocksDirectory);
+            }
             _directory.Dispose();
         }
     }
