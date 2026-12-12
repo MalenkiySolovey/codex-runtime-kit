@@ -139,16 +139,7 @@ public sealed partial class CodexRoutingConfigStore : ICodexRoutingConfigStore
                 }
                 if (modelOverrides.ReasoningEffort != CodexReasoningEffort.Default)
                 {
-                    var effortStr = modelOverrides.ReasoningEffort switch
-                    {
-                        CodexReasoningEffort.None => "none",
-                        CodexReasoningEffort.Minimal => "minimal",
-                        CodexReasoningEffort.Low => "low",
-                        CodexReasoningEffort.Medium => "medium",
-                        CodexReasoningEffort.High => "high",
-                        CodexReasoningEffort.XHigh => "xhigh",
-                        _ => null
-                    };
+                    var effortStr = modelOverrides.ReasoningEffort.ToNativeName();
                     if (effortStr is not null) keysToApply["model_reasoning_effort"] = (effortStr, false);
                 }
                 if (modelOverrides.ReasoningSummary != CodexReasoningSummary.Default)

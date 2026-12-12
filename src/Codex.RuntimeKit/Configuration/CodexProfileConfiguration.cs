@@ -231,6 +231,59 @@ public static class CodexProfileConfiguration
             table.TryGetValue("model_auto_compact_token_limit", out var compact) ? compact as long? : null);
     }
 
+    /// <summary>Extracts the existing global switch fields from a validated effective API configuration.</summary>
+    public static (string Model, CodexModelOverrides Overrides, CodexProviderBlock Provider) ReadApiRoutingProjection(
+        string effectiveConfiguration, CodexProviderBlock trustedProvider)
+    {
+        ArgumentNullException.ThrowIfNull(trustedProvider);
+        var root = Parse(effectiveConfiguration);
+        object? Read(string key) => root.TryGetValue(key, out var value) ? value : null;
+        if (!Equals(Read("model_provider"), trustedProvider.ProviderId) ||
+            Read("model") is not string model || string.IsNullOrWhiteSpace(model) ||
+            Read("model_providers") is not TomlTable providers ||
+            !providers.TryGetValue(trustedProvider.ProviderId, out var definition) || definition is not TomlTable transport)
+            throw new InvalidDataException("The effective API configuration does not match the bound provider.");
+
+        T ParseSetting<T>(string key, Func<string, T?> parse) where T : struct =>
+            root.TryGetValue(key, out var value)
+                ? value is string text && parse(text) is { } setting
+                    ? setting : throw new InvalidDataException($"The profile setting {key} cannot be applied to global routing.")
+                : default;
+        ulong? Timing(string key) => transport.TryGetValue(key, out var value) && value is long and >= 0 ? (ulong)(long)value : null;
+        var effort = ParseSetting<CodexReasoningEffort>("model_reasoning_effort", text =>
+            Enum.GetValues<CodexReasoningEffort>().Where(value => value.ToNativeName() == text)
+                .Select(value => (CodexReasoningEffort?)value).SingleOrDefault());
+        var toolOutput = Read("tool_output_token_limit") as long?;
+        if (toolOutput > int.MaxValue) throw new InvalidDataException("The profile tool_output_token_limit exceeds the global routing range.");
+
+        var overrides = new CodexModelOverrides
+        {
+            ContextWindowTokens = Read("model_context_window") as long?,
+            AutoCompactTokenLimit = Read("model_auto_compact_token_limit") as long?,
+            AutoCompactTokenLimitScope = ParseSetting<CompactLimitScope>("model_auto_compact_token_limit_scope", text => text switch
+            {
+                "total" => CompactLimitScope.Total,
+                "body_after_prefix" => CompactLimitScope.BodyAfterPrefix,
+                _ => null,
+            }),
+            ReasoningEffort = effort,
+            ReasoningSummary = ParseSetting<CodexReasoningSummary>("model_reasoning_summary", ParseNativeEnum<CodexReasoningSummary>),
+            Verbosity = ParseSetting<CodexVerbosity>("model_verbosity", ParseNativeEnum<CodexVerbosity>),
+            ToolOutputTokenLimit = (int?)toolOutput,
+        };
+        return (model, overrides, trustedProvider with
+        {
+            RequestMaxRetries = Timing("request_max_retries"),
+            StreamMaxRetries = Timing("stream_max_retries"),
+            StreamIdleTimeoutMs = Timing("stream_idle_timeout_ms"),
+            WebSocketConnectTimeoutMs = Timing("websocket_connect_timeout_ms"),
+        });
+    }
+
+    private static T? ParseNativeEnum<T>(string text) where T : struct, Enum => Enum.GetValues<T>()
+        .Where(value => !value.Equals(default(T)) && value.ToString().ToLowerInvariant() == text)
+        .Select(value => (T?)value).SingleOrDefault();
+
     internal static IReadOnlyDictionary<string, System.Text.Json.JsonElement> ReadRevisionSettings(string source)
     {
         var values = Parse(source);
