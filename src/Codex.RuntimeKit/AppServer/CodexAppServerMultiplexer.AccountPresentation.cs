@@ -8,6 +8,15 @@ public sealed partial class CodexAppServerMultiplexer
 {
     private const string StaleAccountView = "The account view changed. Read the current profile.";
 
+    internal static bool IsInternalDesktopAuthRead(string method, JsonElement id, JsonElement parameters)
+    {
+        const string prefix = "desktop-auth:";
+        return method == "getAuthStatus" && id.ValueKind == JsonValueKind.String &&
+            id.GetString() is { } key && key.StartsWith(prefix, StringComparison.Ordinal) &&
+            Guid.TryParseExact(key.AsSpan(prefix.Length), "D", out var identity) && identity != Guid.Empty &&
+            Property(parameters, "includeToken").ValueKind == JsonValueKind.True;
+    }
+
     private sealed record DesktopAccountPublication(long Revision, ProfileEntry? Entry, Worker? Worker);
 
     private bool IsCurrentAccountPublication(DesktopAccountPublication scope)

@@ -345,7 +345,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             if (Multiplexer is { } multiplexer)
             {
                 using var socket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
-                await multiplexer.RunDesktopAsync(socket, context.RequestAborted).ConfigureAwait(false);
+                await multiplexer.RunDesktopAsync(socket, context.RequestAborted, verifiedInstalledDesktop: true).ConfigureAwait(false);
                 return;
             }
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, _stopping.Token);

@@ -1198,6 +1198,31 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Equal(fixture.A, fixture.Router.FindThreadOwner(source)!.ProfileId);
     }
 
+    [Theory]
+    [InlineData(true, "0.177.1", true, true)]
+    [InlineData(false, "0.177.1", true, false)]
+    [InlineData(true, NativeVersion, true, false)]
+    [InlineData(true, "0.177.1", false, false)]
+    public async Task OnlyVerifiedDecemberDesktopInternalAuthReadCanReceiveOfficialToken(
+        bool verifiedDesktop, string protocolVersion, bool official, bool expectsToken)
+    {
+        await using var fixture = new Fixture(officialProfiles: official, protocolVersion: protocolVersion);
+        await using var desktop = await fixture.OpenDesktopAsync(verifiedInstalledDesktop: verifiedDesktop);
+        var thread = await desktop.StartThreadAsync();
+        fixture.Router.SetDesktopThread(thread);
+        var id = $"desktop-auth:{Guid.NewGuid():D}";
+        await desktop.SendAsync(new { id, method = "getAuthStatus", @params = new { includeToken = true, refreshToken = true } });
+        var response = await desktop.ReadAsync(frame => ReadString(frame, "id") == id);
+        Assert.Equal(expectsToken, Property(response, "result").TryGetProperty("authToken", out _));
+        var ordinary = await desktop.CallAsync("getAuthStatus", new { includeToken = true });
+        Assert.False(ordinary.TryGetProperty("authToken", out _));
+        var client = await fixture.Router.RequestAsync("getAuthStatus", JsonSerializer.SerializeToElement(new { includeToken = true }));
+        Assert.False(client.TryGetProperty("authToken", out _));
+        var worker = fixture.Processes[fixture.A];
+        Assert.Equal(new[] { expectsToken, false, false }, worker.AuthParameters.Select(p => p.GetProperty("includeToken").GetBoolean()));
+        Assert.All(worker.AuthParameters, p => Assert.False(p.GetProperty("refreshToken").GetBoolean()));
+    }
+
     [Fact]
     public async Task OnlyCurrentOfficialWorkerPublishesVerifiedAccountNotifications()
     {
@@ -1391,10 +1416,10 @@ public sealed class CodexAppServerMultiplexerTests
                 draftTimeProvider: draftTimeProvider, protocolVersion: protocolVersion);
         }
 
-        public async Task<DesktopFixture> OpenDesktopAsync(SendBarrier? barrier = null)
+        public async Task<DesktopFixture> OpenDesktopAsync(SendBarrier? barrier = null, bool verifiedInstalledDesktop = false)
         {
             var pair = await SocketPairAsync(Token);
-            _front = Router.RunDesktopAsync(barrier is null ? pair.Server : new PausedSendSocket(pair.Server, barrier), Token);
+            _front = Router.RunDesktopAsync(barrier is null ? pair.Server : new PausedSendSocket(pair.Server, barrier), Token, verifiedInstalledDesktop);
             var desktop = new DesktopFixture(pair.Client, Token);
             await desktop.CallAsync("initialize", new { clientInfo = new { name = "fixture", version = "1" } });
             await desktop.SendAsync(new { method = "initialized" });

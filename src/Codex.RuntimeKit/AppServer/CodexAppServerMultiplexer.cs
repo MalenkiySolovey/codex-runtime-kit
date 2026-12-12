@@ -336,7 +336,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
 
     private async Task<JsonElement> RouteAsync(string method, JsonElement parameters, Guid? explicitProfile, Guid? contextThread,
         CancellationToken cancellationToken, Action<CodexThreadBinding>? trackDesktopOwner = null, Guid? desktopConnection = null,
-        Action<DesktopAccountPublication>? trackDesktopAccount = null)
+        Action<DesktopAccountPublication>? trackDesktopAccount = null, bool desktopAccountToken = false)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         using var shutdownAdmission = EnterShutdownAdmission();
@@ -354,7 +354,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                 {
                     if (method == "thread/list") await RecoverLogicalListingOnStartAsync(lifetime.Token).ConfigureAwait(false);
                     return await AdmitAsync(method, parameters, explicitProfile, contextThread, lifetime.Token, trackDesktopOwner,
-                        desktopConnection, trackDesktopAccount).ConfigureAwait(false);
+                        desktopConnection, trackDesktopAccount, desktopAccountToken).ConfigureAwait(false);
                 }
                 finally { _logicalViewGate.Release(); }
             }
@@ -368,14 +368,14 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                 throw new CodexMultiplexerException("The chat changed during recovery. Review its current connection before retrying.");
             }
             return await AdmitAsync(method, parameters, explicitProfile, contextThread, cancellationToken, trackDesktopOwner, desktopConnection,
-                trackDesktopAccount).ConfigureAwait(false);
+                trackDesktopAccount, desktopAccountToken).ConfigureAwait(false);
         }
         finally { _admissions.Release(); }
     }
 
     private async Task<JsonElement> AdmitAsync(string method, JsonElement parameters, Guid? explicitProfile, Guid? contextThread,
         CancellationToken cancellationToken, Action<CodexThreadBinding>? trackDesktopOwner, Guid? desktopConnection,
-        Action<DesktopAccountPublication>? trackDesktopAccount)
+        Action<DesktopAccountPublication>? trackDesktopAccount, bool desktopAccountToken)
     {
         var fromDesktop = desktopConnection is not null;
         if (desktopConnection is { } connection && method == "config/batchWrite")
@@ -437,6 +437,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
         Task<JsonElement> pending;
         Worker? responder = null;
+        var allowOfficialDesktopToken = false;
         await entry.Gate.WaitAsync(lifetime.Token).ConfigureAwait(false);
         try
         {
@@ -504,6 +505,9 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                     {
                         VerifyDesktopView(method, view);
                         trackDesktopAccount?.Invoke(new(view.AccountRevision, entry, worker));
+                        allowOfficialDesktopToken = desktopAccountToken && entry.Id == view.DefaultProfile &&
+                            entry.Profile.BindAuthorizationAsync is not null && worker.ProviderId == "openai" && !worker.AuthorizationRejected;
+                        if (allowOfficialDesktopToken) request["includeToken"] = true;
                     }
                     if (scope == CodexRpcScope.Profile && contextThread is { } viewThread)
                         _bindings.Resolve(viewThread, worker.Revision);
@@ -544,6 +548,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         {
             "thread/list" => await ProjectThreadListAsync(response, lifetime.Token, native: responder?.Native).ConfigureAwait(false),
             "model/list" when responder is not null => PublishModelCursor(responder, response),
+            "getAuthStatus" when allowOfficialDesktopToken &&
+                ReadString(Property(response, "result"), "authMethod") is "chatgpt" or "chatgptAuthTokens" => response,
             "getAuthStatus" or "config/read" => RedactCredentialFields(method, response),
             _ => thread is { } returned ? ProjectLogicalFrame(response, returned) : response,
         };

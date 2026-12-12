@@ -9,9 +9,10 @@ namespace Codex.RuntimeKit.AppServer;
 
 public sealed partial class CodexAppServerMultiplexer
 {
-    internal async Task RunDesktopAsync(WebSocket socket, CancellationToken cancellationToken)
+    internal async Task RunDesktopAsync(WebSocket socket, CancellationToken cancellationToken,
+        bool verifiedInstalledDesktop = false)
     {
-        await using var desktop = new DesktopClient(this, socket, cancellationToken);
+        await using var desktop = new DesktopClient(this, socket, cancellationToken, verifiedInstalledDesktop);
         if (Interlocked.CompareExchange(ref _desktop, desktop, null) is not null) return;
         Interlocked.Increment(ref _desktopConnections);
         Volatile.Write(ref _desktopHandshakeFailure, null);
@@ -77,6 +78,7 @@ public sealed partial class CodexAppServerMultiplexer
     {
         private readonly CodexAppServerMultiplexer _host;
         private readonly WebSocket _socket;
+        private readonly bool _verifiedInstalledDesktop;
         private readonly CancellationTokenSource _stop;
         private readonly Channel<OutboundFrame> _outbound = Channel.CreateBounded<OutboundFrame>(new BoundedChannelOptions(128)
         {
@@ -93,10 +95,12 @@ public sealed partial class CodexAppServerMultiplexer
         private int _queuedBytes;
         private bool _initialized;
 
-        public DesktopClient(CodexAppServerMultiplexer host, WebSocket socket, CancellationToken request)
+        public DesktopClient(CodexAppServerMultiplexer host, WebSocket socket, CancellationToken request,
+            bool verifiedInstalledDesktop)
         {
             _host = host;
             _socket = socket;
+            _verifiedInstalledDesktop = verifiedInstalledDesktop;
             _stop = CancellationTokenSource.CreateLinkedTokenSource(host._stop.Token, request);
             Disconnected = _stop.Token;
         }
@@ -222,8 +226,13 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 CodexThreadBinding? routedOwner = null;
                 DesktopAccountPublication? account = null;
-                var response = await _host.RouteAsync(method, Property(frame, "params"), null, null, _stop.Token,
-                    owner => routedOwner = owner, _id, publication => account = publication).ConfigureAwait(false);
+                var parameters = Property(frame, "params");
+                // Only the pinned, PID-verified Store App Server host owns the reserved internal request namespace.
+                // A normal RPC, renderer route or in-process consumer cannot opt into credential-bearing replies.
+                var desktopAccountToken = _verifiedInstalledDesktop && _host._protocolVersion == "0.177.1" &&
+                    IsInternalDesktopAuthRead(method, id, parameters);
+                var response = await _host.RouteAsync(method, parameters, null, null, _stop.Token,
+                    owner => routedOwner = owner, _id, publication => account = publication, desktopAccountToken).ConfigureAwait(false);
                 lock (_state)
                 {
                     // Serialize the last owner check with the replacement notification, not just with the native RPC.
