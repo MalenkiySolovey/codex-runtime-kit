@@ -119,6 +119,8 @@ public sealed partial class CodexAppServerMultiplexer
 
     private async Task RefreshApiUsageAsync(ProfileEntry entry, Func<bool> isCurrent, CancellationToken cancellationToken)
     {
+        using var admission = TryEnterShutdownAdmission();
+        if (admission is null) return;
         if (Volatile.Read(ref entry.Worker) is not null) return;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
         if (!await entry.Gate.WaitAsync(0, lifetime.Token).ConfigureAwait(false)) return;

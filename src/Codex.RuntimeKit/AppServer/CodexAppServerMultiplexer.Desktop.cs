@@ -39,6 +39,7 @@ public sealed partial class CodexAppServerMultiplexer
 
     private async Task<JsonElement> InitializeDesktopAsync(JsonElement parameters, CancellationToken cancellationToken)
     {
+        using var admission = EnterShutdownAdmission();
         var profile = DefaultProfileId;
         if (profile == Guid.Empty)
             return await InitializeWorkspaceReaderAsync(parameters, cancellationToken).ConfigureAwait(false);
@@ -97,10 +98,13 @@ public sealed partial class CodexAppServerMultiplexer
             _host = host;
             _socket = socket;
             _stop = CancellationTokenSource.CreateLinkedTokenSource(host._stop.Token, request);
+            Disconnected = _stop.Token;
         }
 
         public JsonElement? NativeInitialize { get { lock (_state) return _nativeInitialize; } }
         public Guid Id => _id;
+        public CancellationToken Disconnected { get; }
+        public bool IsClosing => Disconnected.IsCancellationRequested;
         public bool Initialized { get { lock (_state) return _initialized; } }
 
         public async Task RunAsync()

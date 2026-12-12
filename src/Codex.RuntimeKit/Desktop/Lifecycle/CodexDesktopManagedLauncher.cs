@@ -301,6 +301,10 @@ public sealed class CodexDesktopManagedLauncher
         "CodexRuntimeKit",
         "ManagedDesktopProfiles");
 
+    /// <summary>Checks the process image and exact registered Store package identity, not merely its name or path.</summary>
+    public static bool IsRegisteredStoreProcess(Process process, CodexDesktopInstallation installation) =>
+        OperatingSystem.IsWindows() && CodexDesktopRegisteredActivation.IsExpectedProcess(process, installation);
+
     internal static bool HasExpectedExecutable(Process process, string expectedExecutablePath)
     {
         try

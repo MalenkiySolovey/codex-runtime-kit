@@ -284,6 +284,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     /// <summary>Releases capacity after a verified idle boundary or the exit of a failed worker.</summary>
     public async Task StopIdleProfileAsync(Guid profileId, CancellationToken cancellationToken = default)
     {
+        using var admission = EnterShutdownAdmission();
         var entry = GetProfile(profileId);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
         await entry.Gate.WaitAsync(lifetime.Token).ConfigureAwait(false);
@@ -306,6 +307,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     /// <summary>Stops a disconnected, still-owned worker before admitting any further execution on that profile.</summary>
     public async Task RecoverDisconnectedProfileAsync(Guid profileId, CancellationToken cancellationToken = default)
     {
+        using var admission = EnterShutdownAdmission();
         var entry = GetProfile(profileId);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
         await entry.Gate.WaitAsync(lifetime.Token).ConfigureAwait(false);
@@ -336,6 +338,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         Action<DesktopAccountPublication>? trackDesktopAccount = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        using var shutdownAdmission = EnterShutdownAdmission();
         if (!_admissions.Wait(0)) throw new CodexMultiplexerException("The managed App Server request queue is full.");
         try
         {
@@ -786,6 +789,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
 
     internal async Task PrewarmDefaultProcessAsync(CancellationToken cancellationToken)
     {
+        using var admission = EnterShutdownAdmission();
         if (DefaultProfileId == Guid.Empty) return;
         var entry = GetProfile(DefaultProfileId);
         await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -892,6 +896,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
 
     private async Task ObserveAsync(ProfileEntry entry, CancellationToken cancellationToken)
     {
+        using var admission = TryEnterShutdownAdmission();
+        if (admission is null) return;
         await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -974,6 +980,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         var entry = GetProfile(worker.Revision.ProfileId);
         try
         {
+            using var admission = TryEnterShutdownAdmission();
+            if (admission is null) return;
             await entry.Gate.WaitAsync(_stop.Token).ConfigureAwait(false);
             try
             {

@@ -47,6 +47,7 @@ public sealed partial class CodexAppServerMultiplexer
     public void SetDefaultProfile(Guid profileId, long? expectedRevision, Action<Guid?>? persist)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        using var admission = EnterShutdownAdmission();
         lock (_selection)
         {
             VerifyMembershipRevision(expectedRevision);
@@ -66,6 +67,7 @@ public sealed partial class CodexAppServerMultiplexer
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        using var admission = EnterShutdownAdmission();
         var index = IndexRegistrations(registrations);
         var enabled = index.Values.Where(entry => entry.Enabled).Select(entry => entry.ProfileId).ToHashSet();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
@@ -191,6 +193,8 @@ public sealed partial class CodexAppServerMultiplexer
                 foreach (var entry in _profiles.Values.Where(entry =>
                     (Volatile.Read(ref entry.Worker) is not null || entry.WarmProcess is not null) && !IsProfileEnabled(entry.Id)))
                 {
+                    using var admission = TryEnterShutdownAdmission();
+                    if (admission is null) break;
                     await entry.Gate.WaitAsync(stop).ConfigureAwait(false);
                     try
                     {

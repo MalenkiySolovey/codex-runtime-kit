@@ -53,14 +53,15 @@ public sealed partial class CodexAppServerMultiplexer
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<CodexThreadMigrationProposal> ProposeMigrationAsync(Guid threadId, Guid targetProfileId,
+    public async Task<CodexThreadMigrationProposal> ProposeMigrationAsync(Guid threadId, Guid targetProfileId,
         CancellationToken cancellationToken = default)
     {
+        using var admission = EnterShutdownAdmission();
         var owner = FindThreadOwner(threadId);
         if (owner is null || owner.ProfileId == UnboundMainThreadOwner)
             throw new CodexMultiplexerException("The selected chat has no verified owner.");
-        return WithMigrationBoundaryAsync(threadId, targetProfileId,
-            (boundary, _) => Task.FromResult(boundary.Proposal), cancellationToken);
+        return await WithMigrationBoundaryAsync(threadId, targetProfileId,
+            (boundary, _) => Task.FromResult(boundary.Proposal), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Replaces the connection of the same managed chat after authorization for the exact proposal.</summary>
@@ -87,6 +88,7 @@ public sealed partial class CodexAppServerMultiplexer
     private async Task<CodexThreadBinding> ExecuteReplacementAsync(Guid threadId, Guid targetProfileId,
         Func<MigrationBoundary, CancellationToken, Task<CodexThreadBinding>> action, CancellationToken token)
     {
+        using var admission = EnterShutdownAdmission();
         await _logicalViewGate.WaitAsync(token).ConfigureAwait(false);
         try
         {

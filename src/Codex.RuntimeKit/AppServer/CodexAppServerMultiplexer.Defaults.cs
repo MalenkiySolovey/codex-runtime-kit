@@ -20,6 +20,7 @@ public sealed partial class CodexAppServerMultiplexer
     private async Task<CodexManagedDefaultsView> ReadManagedDefaultsAsync(Guid profileId, Guid? threadId, long admissionRevision,
         DesktopDefaultsScope? desktop, CancellationToken cancellationToken)
     {
+        using var admission = EnterShutdownAdmission();
         var entry = GetProfile(profileId);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);
         lifetime.CancelAfter(TimeSpan.FromSeconds(35));
@@ -45,6 +46,7 @@ public sealed partial class CodexAppServerMultiplexer
     private async Task<JsonElement> WriteManagedDefaultsAsync(Guid profileId, Guid? threadId, long admissionRevision,
         JsonElement parameters, DesktopDefaultsScope? desktop, CancellationToken cancellationToken)
     {
+        using var admission = EnterShutdownAdmission();
         var (sourceVersion, changes) = ParseDefaultsWrite(parameters);
         var entry = GetProfile(profileId);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);

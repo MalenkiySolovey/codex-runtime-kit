@@ -123,6 +123,33 @@ public sealed partial class CodexThreadBindings
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException) { return true; }
     }
 
+    // Shutdown must not interpret an unreadable directory or orphaned journal as an empty one.
+    internal void RequireResolvedReplacementsForShutdown()
+    {
+        var native = _workspace.ReplacementIntentsDirectory;
+        var logical = _workspace.LogicalReplacementsDirectory;
+        foreach (var entry in ReadJournalDirectory(native))
+        {
+            if (!CodexProfileRevisionStore.PathEquals(entry, logical)) throw Unresolved();
+            foreach (var journal in ReadJournalDirectory(logical, required: true))
+            {
+                if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(journal), "D", out var id) ||
+                    id == Guid.Empty || !CodexProfileRevisionStore.PathEquals(journal, LogicalStatePath(id)) ||
+                    ReadLogicalState(id) is not { Pending: null })
+                    throw Unresolved();
+            }
+        }
+
+        static string[] ReadJournalDirectory(string path, bool required = false)
+        {
+            CodexProfileFiles.ValidateLocalPath(path);
+            try { return Directory.GetFileSystemEntries(path); }
+            catch (DirectoryNotFoundException) when (!required) { return []; }
+        }
+
+        static CodexMultiplexerException Unresolved() => new("A chat replacement is still unresolved.");
+    }
+
     internal void RequireNoPendingReplacement(Guid thread)
     {
         RequireCurrentLogicalWriter(thread);

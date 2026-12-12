@@ -16,6 +16,139 @@ namespace Codex.RuntimeKit.Tests;
 public sealed class CodexAppServerMultiplexerTests
 {
     [Fact]
+    public async Task DesktopShutdownReservationVerifiesBothOwnersAndBlocksNewWorkUntilReleased()
+    {
+        await using var fixture = new Fixture(durableRollouts: true);
+        var mux = fixture.Router;
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var a = await desktop.StartThreadAsync();
+        mux.SetDefaultProfile(fixture.B);
+        var b = await desktop.StartThreadAsync();
+        fixture.Goals[b] = "paused";
+        var connection = Assert.IsType<Guid>(mux.GetDesktopStatus().ConnectionId);
+
+        using (await mux.ReserveDesktopShutdownAsync(connection, fixture.Token))
+        {
+            Assert.All(fixture.Processes.Values, worker => Assert.Contains("thread/goal/get", worker.Methods));
+            Assert.Null(await desktop.TryCallAsync("turn/start", new { threadId = a }));
+            await Assert.ThrowsAsync<CodexMultiplexerException>(() => mux.RequestAsync("thread/start",
+                cancellationToken: fixture.Token));
+            await Assert.ThrowsAsync<CodexMultiplexerException>(() => mux.ReserveDesktopShutdownAsync(connection, fixture.Token));
+            Assert.Throws<CodexMultiplexerException>(() => mux.SetDefaultProfile(fixture.A));
+            Assert.All(fixture.Processes.Values, worker => Assert.Empty(worker.TurnStarts));
+        }
+
+        await desktop.CallAsync("turn/start", new { threadId = a });
+        Assert.Single(fixture.Processes[fixture.A].TurnStarts);
+        Assert.Empty(fixture.Processes[fixture.B].TurnStarts);
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() => mux.ReserveDesktopShutdownAsync(connection, fixture.Token));
+    }
+
+    [Fact]
+    public async Task DesktopShutdownRefusesAnActiveGoalWithoutClosingTransport()
+    {
+        await using var fixture = new Fixture(durableRollouts: true);
+        var mux = fixture.Router;
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var thread = await desktop.StartThreadAsync();
+        fixture.Goals[thread] = "active";
+        var connection = Assert.IsType<Guid>(mux.GetDesktopStatus().ConnectionId);
+
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() => mux.ReserveDesktopShutdownAsync(Guid.NewGuid(), fixture.Token));
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() => mux.ReserveDesktopShutdownAsync(connection, fixture.Token));
+        Assert.Contains("thread/goal/get", fixture.Processes[fixture.A].Methods);
+        Assert.False(fixture.Processes[fixture.A].HasExited);
+        Assert.True(mux.GetDesktopStatus().Initialized);
+        fixture.Goals[thread] = "paused";
+        using var reservation = await mux.ReserveDesktopShutdownAsync(connection, fixture.Token);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DesktopShutdownProbeReleasesAdmissionAfterCancellationOrDisconnect(bool disconnect)
+    {
+        await using var fixture = new Fixture(durableRollouts: true);
+        var mux = fixture.Router;
+        await using var desktop = await fixture.OpenDesktopAsync();
+        _ = await desktop.StartThreadAsync();
+        var connection = Assert.IsType<Guid>(mux.GetDesktopStatus().ConnectionId);
+        var worker = fixture.Processes[fixture.A];
+        var block = worker.BlockGoalRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(fixture.Token);
+        var probe = mux.ReserveDesktopShutdownAsync(connection, stop.Token);
+        try
+        {
+            await worker.GoalReadReceived.Task.WaitAsync(fixture.Token);
+            if (disconnect)
+            {
+                await desktop.DisposeAsync();
+                await fixture.WaitForDesktopDisconnectAsync();
+            }
+            else stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probe.WaitAsync(TimeSpan.FromSeconds(2), fixture.Token));
+        }
+        finally { block.TrySetResult(); }
+        if (disconnect)
+        {
+            await using var replacement = await fixture.OpenDesktopAsync();
+            Assert.NotEqual(connection, mux.GetDesktopStatus().ConnectionId);
+            using var reserved = await mux.ReserveDesktopShutdownAsync(mux.GetDesktopStatus().ConnectionId!.Value, fixture.Token);
+        }
+        else
+        {
+            using var reserved = await mux.ReserveDesktopShutdownAsync(connection, fixture.Token);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DesktopShutdownRefusesUnresolvedJournalsWithoutRecoveringThem(bool logical)
+    {
+        await using var fixture = new Fixture(durableRollouts: true);
+        var mux = fixture.Router;
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var thread = await desktop.StartThreadAsync();
+        var connection = Assert.IsType<Guid>(mux.GetDesktopStatus().ConnectionId);
+        var workspace = new CodexManagedWorkspace(Path.GetDirectoryName(fixture.WorkspaceConfigPath)!);
+        var directory = logical ? workspace.LogicalReplacementsDirectory : workspace.ReplacementIntentsDirectory;
+        Directory.CreateDirectory(directory);
+        var journal = Path.Combine(directory, logical ? ".incomplete.tmp" : $"{thread:D}.json");
+        const string contents = "unverified fixture journal";
+        File.WriteAllText(journal, contents);
+
+        var refused = await Assert.ThrowsAsync<CodexMultiplexerException>(() =>
+            mux.ReserveDesktopShutdownAsync(connection, fixture.Token));
+        Assert.Contains("replacement", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(contents, File.ReadAllText(journal));
+        Assert.True(mux.GetDesktopStatus().Initialized);
+
+        File.Delete(journal);
+        using var reservation = await mux.ReserveDesktopShutdownAsync(connection, fixture.Token);
+    }
+
+    [Fact]
+    public async Task DesktopShutdownCannotPassAnAdmittedButUnansweredThreadStart()
+    {
+        await using var fixture = new Fixture(durableRollouts: true);
+        var mux = fixture.Router;
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var connection = Assert.IsType<Guid>(mux.GetDesktopStatus().ConnectionId);
+        var worker = fixture.Processes[fixture.A];
+        var block = worker.BlockStart = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var start = desktop.StartThreadAsync();
+        try
+        {
+            await worker.StartReceived.Task.WaitAsync(fixture.Token);
+            await Assert.ThrowsAsync<CodexMultiplexerException>(() => mux.ReserveDesktopShutdownAsync(connection, fixture.Token));
+        }
+        finally { block.TrySetResult(); }
+        _ = await start;
+        using var reservation = await mux.ReserveDesktopShutdownAsync(connection, fixture.Token);
+    }
+
+    [Fact]
     public async Task ColdApiUsageOnlyPreparesTheAdmittedDefaultAndNeverLaunchesAWorker()
     {
         await using var fixture = new Fixture(apiUsage: true);
@@ -1264,6 +1397,8 @@ public sealed class CodexAppServerMultiplexerTests
         public string? RolloutDirectory { get; init; }
         public ConcurrentDictionary<Guid, string>? Goals { get; init; }
         public TaskCompletionSource ActiveGoalRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource GoalReadReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource? BlockGoalRead { get; set; }
         public bool GatewayRequired { get; set; }
         public ConcurrentQueue<string> Methods { get; } = new();
         public ConcurrentQueue<JsonElement> ThreadStarts { get; } = new();
@@ -1336,6 +1471,11 @@ public sealed class CodexAppServerMultiplexerTests
                     {
                         RateReceived.TrySetResult();
                         if (BlockRate is { } block) await block.Task.WaitAsync(_stop.Token);
+                    }
+                    else if (method == "thread/goal/get" && BlockGoalRead is { } barrier)
+                    {
+                        GoalReadReceived.TrySetResult();
+                        await barrier.Task.WaitAsync(_stop.Token);
                     }
                     else if (method == "getAuthStatus") AuthParameters.Enqueue(parameters.Clone());
                     object result = method switch
