@@ -472,6 +472,9 @@ public sealed partial class CodexAppServerMultiplexer
                     UpdateExecution(active);
                 }
                 else if (turnId is not null && (turnId != state.LastTurn || method is "turn/started" or "turn/completed")) return;
+                else if (method is "thread/goal/cleared" or "thread/goal/updated" or "thread/queue/changed" ||
+                    (method == "thread/status/changed" && ReadString(Property(parameters, "status"), "type") == "idle"))
+                    _host.SignalIdleBoundary(Revision.ProfileId);
                 _host.PublishThread(this, frame);
             }
             if (usage is not null) _host.PublishApiTokenObservation(usage);

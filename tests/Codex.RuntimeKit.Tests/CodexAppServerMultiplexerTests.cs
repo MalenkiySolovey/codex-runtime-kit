@@ -450,6 +450,86 @@ public sealed class CodexAppServerMultiplexerTests
         },
     };
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AtomicProfileSaveWaitsForActiveWorkAndRotatesOnlyItsWorker(bool withActiveGoal)
+    {
+        await using var fixture = new Fixture(withDefaults: true, durableRollouts: true);
+        var mux = fixture.Router;
+        Assert.Null(mux.ReadRunningRevisionId(fixture.A));
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var a = await desktop.StartThreadAsync();
+        mux.SetDefaultProfile(fixture.B);
+        var b = await desktop.StartThreadAsync();
+        var oldA = fixture.Processes[fixture.A];
+        var oldB = fixture.Processes[fixture.B];
+        var revisionA = Assert.IsType<string>(mux.ReadRunningRevisionId(fixture.A));
+        var revisionB = Assert.IsType<string>(mux.ReadRunningRevisionId(fixture.B));
+        var path = fixture.PreparedFiles[fixture.A].ConfigurationPath;
+        var source = await File.ReadAllTextAsync(path, fixture.Token);
+        await desktop.CallAsync("turn/start", new { threadId = a, input = Array.Empty<object>() });
+        await desktop.CallAsync("turn/start", new { threadId = b, input = Array.Empty<object>() });
+        if (withActiveGoal) fixture.Goals[a] = "active";
+
+        await SaveAsync("model_context_window = [");
+        await WaitAsync(() => mux.GetRevision(fixture.A).State == CodexProfileRevisionState.InvalidSource);
+        Assert.Equal(revisionA, mux.ReadRunningRevisionId(fixture.A));
+        Assert.False(oldA.HasExited);
+
+        await SaveAsync(source + "\nmodel_context_window = 272000\nmodel_auto_compact_token_limit = 244800\n");
+        await WaitAsync(() => mux.GetRevision(fixture.A) is { State: CodexProfileRevisionState.Pending, Desired: not null });
+        Assert.Equal(revisionA, mux.ReadRunningRevisionId(fixture.A));
+        Assert.Equal(revisionA, mux.GetExecution(a)?.RevisionId);
+        Assert.Equal(revisionB, mux.ReadRunningRevisionId(fixture.B));
+
+        await desktop.CallAsync("turn/interrupt", new { threadId = a, turnId = "same-native-turn-id" });
+        await desktop.ReadAsync(frame => ReadString(frame, "method") == "turn/completed");
+        if (withActiveGoal)
+        {
+            await oldA.ActiveGoalRead.Task.WaitAsync(fixture.Token);
+            Assert.Equal(CodexProfileRevisionState.Pending, mux.GetRevision(fixture.A).State);
+            Assert.False(oldA.HasExited);
+            fixture.Goals[a] = "paused";
+            await oldA.EmitAsync("thread/goal/updated", new { threadId = a, goal = new { threadId = a, status = "paused" } });
+        }
+        await WaitAsync(() => mux.ReadRunningRevisionId(fixture.A) is { } current && current != revisionA &&
+            mux.GetRevision(fixture.A).State == CodexProfileRevisionState.Current);
+        Assert.True(oldA.HasExited);
+        var replacement = fixture.Processes[fixture.A];
+        Assert.NotSame(oldA, replacement);
+        Assert.Equal(272000L, replacement.LaunchSettings?.ContextWindow);
+        Assert.Equal(244800L, replacement.LaunchSettings?.AutoCompactTokenLimit);
+        Assert.Same(oldB, fixture.Processes[fixture.B]);
+        Assert.Equal(revisionB, mux.ReadDefaultRevisionStatus()?.Applied.RevisionId);
+        Assert.Equal(fixture.A, mux.FindThreadOwner(a)?.ProfileId);
+        Assert.Equal(fixture.B, mux.FindThreadOwner(b)?.ProfileId);
+
+        await desktop.CallAsync("turn/start", new { threadId = a, input = Array.Empty<object>() });
+        Assert.Single(replacement.TurnStarts);
+        Assert.Equal(mux.ReadRunningRevisionId(fixture.A), mux.GetExecution(a)?.RevisionId);
+        Assert.Single(oldB.TurnStarts);
+        Assert.Equal(revisionB, mux.GetExecution(b)?.RevisionId);
+
+        async Task SaveAsync(string contents)
+        {
+            await File.WriteAllTextAsync(path + ".tmp", contents, fixture.Token);
+            File.Move(path + ".tmp", path, overwrite: true);
+        }
+
+        async Task WaitAsync(Func<bool> verify)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(8);
+            while (!verify())
+            {
+                Assert.True(DateTime.UtcNow < deadline,
+                    $"Revision state: {mux.GetRevision(fixture.A).State}; active execution: {mux.GetExecution(a) is not null}; " +
+                    $"first worker: {string.Join(", ", oldA.Methods)}; latest worker: {string.Join(", ", fixture.Processes[fixture.A].Methods)}");
+                await Task.Delay(25, fixture.Token);
+            }
+        }
+    }
+
     [Fact]
     public async Task DefaultChangesKeepExecutionAndCollidingApprovalsWithTheirOriginalWorkers()
     {
@@ -1059,6 +1139,7 @@ public sealed class CodexAppServerMultiplexerTests
         public Guid A { get; } = Guid.NewGuid();
         public Guid B { get; } = Guid.NewGuid();
         public ConcurrentDictionary<Guid, Guid> Threads { get; } = [];
+        public ConcurrentDictionary<Guid, string> Goals { get; } = [];
         public ConcurrentDictionary<Guid, NativeFixture> Processes { get; } = [];
         public ConcurrentDictionary<Guid, int> Prepared { get; } = [];
         public ConcurrentDictionary<Guid, CodexProfileFiles> PreparedFiles { get; } = [];
@@ -1071,7 +1152,7 @@ public sealed class CodexAppServerMultiplexerTests
 
         public Fixture(int extraProfiles = 0, bool allEnabled = true, bool withDefaults = false, bool officialProfiles = false,
             bool apiUsage = false, Func<string, JsonElement, object>? workspaceConfigRpc = null,
-            TimeProvider? draftTimeProvider = null)
+            TimeProvider? draftTimeProvider = null, bool durableRollouts = false)
         {
             var profileRoot = Path.Combine(_directory.Path, "profiles");
             var catalogRoot = Path.Combine(_directory.Path, "catalogs");
@@ -1126,11 +1207,20 @@ public sealed class CodexAppServerMultiplexerTests
             var others = Enumerable.Range(0, extraProfiles).Select(index => Register(Guid.NewGuid(), allEnabled || index % 2 == 0));
             if (apiUsage) others = others.Append(Register(handshakeProfile, true));
             Registrations = [Register(A, true), Register(B, true), .. others];
-            Router = new(new CodexManagedWorkspace(Path.Combine(_directory.Path, "native")), store,
+            var workspace = new CodexManagedWorkspace(Path.Combine(_directory.Path, "native"));
+            Router = new(workspace, store,
                 Registrations, handshakeProfile, _directory.Path, Path.Combine(_directory.Path, "private"),
-                (profile, _, _, _) => Task.FromResult<ICodexMultiplexerProcess>(Processes.AddOrUpdate(profile.ProfileId,
-                    id => new NativeFixture(id, Threads, withDefaults), (id, current) =>
-                        current.HasExited ? new(id, Threads, withDefaults) : current)), workerCapacity: 2,
+                (profile, revision, _, _) =>
+                {
+                    NativeFixture Start(Guid id) => new(id, Threads, withDefaults)
+                    {
+                        LaunchSettings = CodexProfileConfiguration.ReadModelSettings(store.ReadEffectiveConfiguration(revision)),
+                        RolloutDirectory = durableRollouts ? workspace.SessionsDirectory : null,
+                        Goals = durableRollouts ? Goals : null,
+                    };
+                    return Task.FromResult<ICodexMultiplexerProcess>(Processes.AddOrUpdate(profile.ProfileId, Start,
+                        (id, current) => current.HasExited ? Start(id) : current));
+                }, workerCapacity: 2,
                 startWorkspaceReader: workspaceConfigRpc is null ? null : (_, _) =>
                     Task.FromResult<ICodexMultiplexerProcess>(new NativeFixture(Guid.Empty, Threads, false, workspaceConfigRpc)),
                 draftTimeProvider: draftTimeProvider);
@@ -1170,6 +1260,10 @@ public sealed class CodexAppServerMultiplexerTests
         public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
         public string ExecutablePath { get; } = Environment.ProcessPath!;
         public bool HasExited => Volatile.Read(ref _disposed) != 0;
+        public CodexProfileModelSettings? LaunchSettings { get; init; }
+        public string? RolloutDirectory { get; init; }
+        public ConcurrentDictionary<Guid, string>? Goals { get; init; }
+        public TaskCompletionSource ActiveGoalRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool GatewayRequired { get; set; }
         public ConcurrentQueue<string> Methods { get; } = new();
         public ConcurrentQueue<JsonElement> ThreadStarts { get; } = new();
@@ -1226,6 +1320,11 @@ public sealed class CodexAppServerMultiplexerTests
                         if (BlockStart is { } block) await block.Task.WaitAsync(_stop.Token);
                         thread = Guid.NewGuid();
                         threads[thread] = profile;
+                        if (RolloutDirectory is { } directory)
+                        {
+                            Directory.CreateDirectory(directory);
+                            File.WriteAllText(Path.Combine(directory, $"rollout-{thread:D}.jsonl"), "{}\n");
+                        }
                     }
                     else if (method == "turn/start") TurnStarts.Enqueue(parameters.Clone());
                     else if (method == "model/list")
@@ -1242,7 +1341,14 @@ public sealed class CodexAppServerMultiplexerTests
                     object result = method switch
                     {
                         "initialize" => new { userAgent = "fixture/" + NativeVersion },
+                        "thread/start" or "thread/read" or "thread/resume" when RolloutDirectory is { } rollouts => new
+                        {
+                            thread = new { id = thread, path = Path.Combine(rollouts, $"rollout-{thread:D}.jsonl"),
+                                status = new { type = "idle" }, turns = Array.Empty<object>() },
+                        },
                         "thread/start" or "thread/read" or "thread/resume" => new { thread = new { id = thread, status = new { type = "idle" } } },
+                        "thread/queue/list" when RolloutDirectory is not null => new { data = Array.Empty<object>() },
+                        "thread/goal/get" when Goals is not null => ReadGoal(thread),
                         "thread/list" => new { data = threads.Keys.Select(id => new { id }).ToArray(), nextCursor = "fixture-cursor" },
                         "thread/loaded/list" => new
                         {
@@ -1288,6 +1394,13 @@ public sealed class CodexAppServerMultiplexerTests
             await _send.WaitAsync(_stop.Token);
             try { await SendFrameAsync(socket, frame, _stop.Token); }
             finally { _send.Release(); }
+        }
+
+        private object ReadGoal(Guid thread)
+        {
+            var status = Goals?.GetValueOrDefault(thread);
+            if (status == "active") ActiveGoalRead.TrySetResult();
+            return new { goal = status is null ? null : new { threadId = thread, status } };
         }
 
         public async ValueTask DisposeAsync()

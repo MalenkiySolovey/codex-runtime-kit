@@ -222,6 +222,19 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     public CodexProfileRevisionStatus? ReadRevisionStatus(Guid profileId) =>
         _profiles.TryGetValue(profileId, out var entry) ? ReadRevisionStatus(entry) : null;
 
+    /// <summary>Reads the revision of a connected worker, not a cold or merely prepared connection.</summary>
+    public string? ReadRunningRevisionId(Guid profileId)
+    {
+        if (!_profiles.TryGetValue(profileId, out var entry) || Volatile.Read(ref entry.Worker) is not { } worker)
+            return null;
+        try
+        {
+            return worker.IsConnected && !worker.AuthorizationRejected && !worker.Native.HasExited &&
+                ReferenceEquals(worker, Volatile.Read(ref entry.Worker)) ? worker.Revision.RevisionId : null;
+        }
+        catch (InvalidOperationException) { return null; } // The native process handle can close during retirement.
+    }
+
     public CodexThreadBinding? FindThreadOwner(Guid threadId) => _bindings.Find(_bindings.CurrentNativeIdOf(threadId));
 
     public CodexProfileRevisionStatus GetRevision(Guid profileId) => ReadRevisionStatus(GetProfile(profileId)) ??
@@ -893,7 +906,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
     {
         if (entry.Worker is not { } worker) return CodexProfileRevisionState.Current;
         if (!worker.IsConnected) return CodexProfileRevisionState.RuntimeUnverified;
-        if (!await VerifyIdleAsync(worker, cancellationToken).ConfigureAwait(false)) return CodexProfileRevisionState.Pending;
+        if (!await VerifyIdleAsync(worker, cancellationToken, allowStoredGoals: true).ConfigureAwait(false))
+            return CodexProfileRevisionState.Pending;
         var subscriptions = worker.SnapshotSubscriptions();
         var selections = worker.Scope.SnapshotSelections();
         using var transaction = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);

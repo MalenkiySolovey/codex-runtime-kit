@@ -74,6 +74,21 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
     public CodexAppServerMultiplexer? Multiplexer { get; }
     public bool IsBoundAuthorizationRejected => Volatile.Read(ref _authorizationRejected) != 0;
 
+    /// <summary>Reads a revision only after the owned Desktop acknowledged the single-profile worker.</summary>
+    public string? ReadRunningRevisionId(Guid profileId)
+    {
+        if (Multiplexer is { } multiplexer) return multiplexer.ReadRunningRevisionId(profileId);
+        if (Volatile.Read(ref _disposed) != 0 || IsBoundAuthorizationRejected ||
+            Volatile.Read(ref _worker) is not { } worker || worker.Revision.ProfileId != profileId)
+            return null;
+        try
+        {
+            return worker.RevisionReady.IsCompletedSuccessfully && !worker.Native.HasExited &&
+                ReferenceEquals(worker, Volatile.Read(ref _worker)) ? worker.Revision.RevisionId : null;
+        }
+        catch (InvalidOperationException) { return null; } // The native process handle can close during retirement.
+    }
+
     public event EventHandler? NativeIdleBoundary;
 
     public Task WaitForDesktopAsync(CancellationToken cancellationToken = default) =>
