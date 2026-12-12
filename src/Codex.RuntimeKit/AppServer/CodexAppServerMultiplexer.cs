@@ -105,7 +105,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         Func<CodexMultiplexerProfile, CodexProfileRevision, string, CancellationToken, Task<ICodexMultiplexerProcess>> startProcess,
         int workerCapacity, Func<CodexThreadWriterIdentity, bool>? hasReplacementWriterExited = null,
         Func<string, CancellationToken, Task<ICodexMultiplexerProcess>>? startWorkspaceReader = null,
-        TimeProvider? draftTimeProvider = null)
+        TimeProvider? draftTimeProvider = null, string protocolVersion = NativeVersion)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(workerCapacity, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(workerCapacity, 32);
@@ -119,6 +119,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         _startProcess = startProcess;
         _hasReplacementWriterExited = hasReplacementWriterExited ?? CodexProcessLifecycle.HasNativeWriterExited;
         _draftTimeProvider = draftTimeProvider ?? TimeProvider.System;
+        _protocolVersion = protocolVersion;
         _startWorkspaceReader = startWorkspaceReader;
         _capacity = new(workerCapacity, workerCapacity);
         var index = IndexRegistrations(profiles);
@@ -342,6 +343,9 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         if (!_admissions.Wait(0)) throw new CodexMultiplexerException("The managed App Server request queue is full.");
         try
         {
+            if (Classify(method) == CodexRpcScope.ProjectWrite ||
+                (_protocolVersion == "0.177.1" && desktopConnection.HasValue && method is "project/list" or "project/read"))
+                return await RouteProjectAsync(method, parameters, desktopConnection, cancellationToken).ConfigureAwait(false);
             if (method is "thread/list" or "thread/loaded/list")
             {
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, cancellationToken);

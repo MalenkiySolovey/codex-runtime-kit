@@ -7,6 +7,7 @@ internal enum CodexRpcScope
 {
     Unsupported,
     Workspace,
+    ProjectWrite,
     Profile,
     NewThread,
     ThreadRead,
@@ -24,6 +25,8 @@ internal static class CodexMultiplexerProtocol
 
     public static CodexRpcScope Classify(string method) => method switch
     {
+        "project/create" or "project/import" or "project/update" or "project/move" or
+            "project/delete" or "thread/metadata/update" => CodexRpcScope.ProjectWrite,
         "thread/list" or "thread/loaded/list" or "project/list" or "project/read" or "threadSection/list" or
             "skills/list" or "hooks/list" or "windowsSandbox/readiness" => CodexRpcScope.Workspace,
         "model/list" or "modelProvider/list" or "modelProvider/capabilities/read" or

@@ -14,6 +14,26 @@ namespace Codex.RuntimeKit.Tests;
 
 public sealed class CodexAppServerMultiplexerMigrationTests
 {
+    [Fact]
+    public async Task ProjectAssignmentTargetsTheReplacementAndPublishesTheLogicalChat()
+    {
+        await using var fixture = new MigrationFixture(targetApi: true, protocolVersion: "0.177.1");
+        var thread = await fixture.StartThreadAsync();
+        fixture.SeedPortableCheckpoint(thread, withResponseId: true);
+        var binding = await fixture.ReplaceAsync(thread);
+        Assert.NotEqual(thread, binding.ThreadId);
+        await using var desktop = await fixture.ConnectDesktopAsync();
+        var projectId = Guid.NewGuid();
+        await desktop.SendAsync(new { id = 2, method = "thread/metadata/update", @params = new { threadId = thread, projectId } });
+        var notification = await desktop.ReceiveAsync();
+        Assert.Equal("thread/project/updated", ReadString(notification, "method"));
+        Assert.Equal(thread, ReadThreadId(notification.GetProperty("params")));
+        Assert.Equal(projectId, ReadGuid(notification.GetProperty("params"), "projectId"));
+        Assert.Equal(thread, ReadThreadId((await desktop.ReceiveAsync()).GetProperty("result")));
+        Assert.Equal(binding.ThreadId, fixture.Current(Guid.Empty).AssignedThread);
+        Assert.Equal(binding, fixture.Router.FindThreadOwner(thread));
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -1101,8 +1121,11 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         private int _targetPreparations;
         private bool _sourceEnabled = true;
 
-        public MigrationFixture(bool sourceApi = false, bool targetApi = false, bool useMainStorage = false)
+        private readonly string _protocolVersion;
+        public MigrationFixture(bool sourceApi = false, bool targetApi = false, bool useMainStorage = false,
+            string protocolVersion = NativeVersion)
         {
+            _protocolVersion = protocolVersion;
             Source = Guid.NewGuid();
             Target = Guid.NewGuid();
             _project = Path.Combine(_directory.Path, "project");
@@ -1139,7 +1162,8 @@ public sealed class CodexAppServerMultiplexerMigrationTests
                 (profile, _, _, _) => Task.FromResult<ICodexMultiplexerProcess>(CreateProcess(profile.ProfileId)), workerCapacity: 2,
                 hasReplacementWriterExited: writer => writer != UnverifiableWriter &&
                     _processes.Values.SelectMany(group => group).Any(process => process.Identity == writer && process.HasExited),
-                startWorkspaceReader: (_, _) => Task.FromResult<ICodexMultiplexerProcess>(CreateProcess(Guid.Empty)));
+                startWorkspaceReader: (_, _) => Task.FromResult<ICodexMultiplexerProcess>(CreateProcess(Guid.Empty)),
+                protocolVersion: _protocolVersion);
 
         public Guid Source { get; }
         public Guid Target { get; }
@@ -1274,7 +1298,8 @@ public sealed class CodexAppServerMultiplexerMigrationTests
                 () => profile == Target ? TargetCreationTimeOffset : 0,
                 profile == Guid.Empty, () => profile == Guid.Empty ? ReaderFault : ColdHistoryFault.None,
                 () => profile == Target ? ForkError : null, () => profile == Target && LoseForkReply,
-                () => profile == Target ? TargetModalities : ["text"], () => OmitThreadLineageFromList);
+                () => profile == Target ? TargetModalities : ["text"], () => OmitThreadLineageFromList)
+                { ProtocolVersion = _protocolVersion };
             if (!_processes.TryGetValue(profile, out var processes))
                 _processes.Add(profile, processes = []);
             processes.Add(process);
@@ -1345,6 +1370,8 @@ public sealed class CodexAppServerMultiplexerMigrationTests
         public CodexThreadWriterIdentity Identity => new(ProcessId, StartedAt, ExecutablePath);
         public bool HasExited => Volatile.Read(ref _disposed) != 0;
         public ConcurrentQueue<string> Methods { get; } = new();
+        public string ProtocolVersion { get; init; } = NativeVersion;
+        public Guid? AssignedThread { get; private set; }
         public ConcurrentQueue<JsonElement> Selections { get; } = new();
         public long? NextUsage { get; set; }
         public bool BlockResume { get; set; }
@@ -1376,6 +1403,11 @@ public sealed class CodexAppServerMultiplexerMigrationTests
                     if (id.ValueKind == JsonValueKind.Undefined) continue;
                     var parameters = Property(frame, "params");
                     var thread = ReadThreadId(parameters) ?? Guid.Empty;
+                    if (method == "thread/metadata/update")
+                    {
+                        AssignedThread = thread;
+                        await SendFrameAsync(socket, new { method = "thread/project/updated", @params = parameters }, _stop.Token);
+                    }
                     if (method == "thread/unsubscribe" && rejectUnsubscribe())
                     {
                         await SendFrameAsync(socket, new { id, error = new { code = -32600, message = "unsubscribe rejected" } }, _stop.Token);
@@ -1414,7 +1446,8 @@ public sealed class CodexAppServerMultiplexerMigrationTests
 
                     object result = method switch
                     {
-                        "initialize" => new { userAgent = "fixture/" + NativeVersion },
+                        "initialize" => new { userAgent = "fixture/" + ProtocolVersion },
+                        "thread/metadata/update" => ReadThread(thread),
                         "model/list" => new
                         {
                             data = new object[]

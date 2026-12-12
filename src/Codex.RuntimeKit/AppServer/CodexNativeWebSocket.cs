@@ -220,6 +220,8 @@ internal interface ICodexMultiplexerProcess : IAsyncDisposable
 internal sealed class CodexNativeWebSocketRequests(WebSocket socket, bool leaveOpen = false) : ICodexAppServerRequests, IDisposable
 {
     private int _requestId;
+    internal JsonElement Handshake { get; private set; }
+    internal Action<JsonElement>? ProjectNotification { get; set; }
 
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
@@ -233,6 +235,7 @@ internal sealed class CodexNativeWebSocketRequests(WebSocket socket, bool leaveO
     internal async Task<JsonElement> InitializeAsync(JsonElement parameters, CancellationToken cancellationToken, bool sendInitialized = true)
     {
         var result = await RequestAsync("initialize", parameters, cancellationToken: cancellationToken).ConfigureAwait(false);
+        Handshake = result;
         if (sendInitialized)
             await socket.SendAsync("{\"method\":\"initialized\"}"u8.ToArray(), WebSocketMessageType.Text, true,
                 cancellationToken).ConfigureAwait(false);
@@ -260,10 +263,21 @@ internal sealed class CodexNativeWebSocketRequests(WebSocket socket, bool leaveO
                 throw new UnauthorizedAccessException(CodexNativeChatGptAccount.RejectedMessage);
             }
 
+            if (data.TryGetProperty("method", out var notification))
+            {
+                if (!data.TryGetProperty("id", out _) && notification.ValueKind == JsonValueKind.String &&
+                    notification.GetString() is "project/changed" or "thread/project/updated")
+                    ProjectNotification?.Invoke(data);
+                continue;
+            }
             if (!data.TryGetProperty("id", out var responseId) || responseId.ValueKind != JsonValueKind.Number ||
                 !responseId.TryGetInt32(out var number) || number != id)
                 continue;
             if (data.TryGetProperty("result", out var result)) return result.Clone();
+            if (method is "project/import" or "project/create" &&
+                CodexMultiplexerProtocol.ReadString(CodexMultiplexerProtocol.Property(data, "error"), "message")
+                    ?.StartsWith("idempotency key refers to deleted project:", StringComparison.Ordinal) == true)
+                throw new CodexAppServerRpcException("idempotency key refers to deleted project: unavailable", -32602, null);
             if (method == "thread/goal/get" &&
                 CodexMultiplexerProtocol.ReadString(CodexMultiplexerProtocol.Property(data, "error"), "message") == "goals feature is disabled")
                 throw new CodexAppServerRpcException("goals feature is disabled", null, null);

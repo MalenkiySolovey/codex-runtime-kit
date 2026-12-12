@@ -16,6 +16,38 @@ namespace Codex.RuntimeKit.Tests;
 public sealed class CodexAppServerMultiplexerTests
 {
     [Fact]
+    public async Task DesktopProjectsUseOneRegistryAndRefuseStaleMetadataOrUnrelatedThreadChanges()
+    {
+        var id = Guid.NewGuid();
+        var threadId = Guid.NewGuid();
+        var calls = new ConcurrentQueue<string>();
+        var metadata = "first";
+        object Respond(string method, JsonElement parameters)
+        {
+            calls.Enqueue(method);
+            if (method == "thread/metadata/update") return new { thread = new { id = threadId } };
+            if (method == "project/import") Assert.Single(parameters.GetProperty("threads").EnumerateArray());
+            return new { project = new { id, name = "P", roots = Array.Empty<object>(), metadata = new { value = metadata } } };
+        }
+        await using var fixture = new Fixture(workspaceConfigRpc: Respond, protocolVersion: "0.177.1");
+        await using var desktop = await fixture.OpenDesktopAsync();
+        await desktop.CallAsync("project/create", new { name = "P", roots = Array.Empty<object>(), idempotencyKey = "p" });
+        await desktop.CallAsync("project/import", new { name = "P", threads = new[] { threadId, threadId }, idempotencyKey = "p" });
+        await desktop.CallAsync("thread/metadata/update", new { threadId, projectId = id });
+        await desktop.CallAsync("project/move", new { projectId = id });
+        metadata = "concurrent";
+        Assert.Null(await desktop.TryCallAsync("project/update", new { projectId = id, metadata = new { value = "stale" } }));
+        Assert.DoesNotContain("project/update", calls);
+        Assert.Null(await desktop.TryCallAsync("thread/metadata/update", new { threadId, projectId = id, gitInfo = new { branch = "x" } }));
+        Assert.Equal(1, calls.Count(m => m == "thread/metadata/update"));
+        await desktop.CallAsync("project/read", new { projectId = id });
+        await desktop.CallAsync("project/update", new { projectId = id, name = "new" });
+        await desktop.CallAsync("project/delete", new { projectId = id });
+        Assert.Contains("project/delete", calls);
+        Assert.All(fixture.Processes.Values, process => Assert.DoesNotContain("project/create", process.Methods));
+    }
+
+    [Fact]
     public async Task DesktopShutdownReservationVerifiesBothOwnersAndBlocksNewWorkUntilReleased()
     {
         await using var fixture = new Fixture(durableRollouts: true);
@@ -1285,7 +1317,7 @@ public sealed class CodexAppServerMultiplexerTests
 
         public Fixture(int extraProfiles = 0, bool allEnabled = true, bool withDefaults = false, bool officialProfiles = false,
             bool apiUsage = false, Func<string, JsonElement, object>? workspaceConfigRpc = null,
-            TimeProvider? draftTimeProvider = null, bool durableRollouts = false)
+            TimeProvider? draftTimeProvider = null, bool durableRollouts = false, string protocolVersion = NativeVersion)
         {
             var profileRoot = Path.Combine(_directory.Path, "profiles");
             var catalogRoot = Path.Combine(_directory.Path, "catalogs");
@@ -1345,7 +1377,7 @@ public sealed class CodexAppServerMultiplexerTests
                 Registrations, handshakeProfile, _directory.Path, Path.Combine(_directory.Path, "private"),
                 (profile, revision, _, _) =>
                 {
-                    NativeFixture Start(Guid id) => new(id, Threads, withDefaults)
+                    NativeFixture Start(Guid id) => new(id, Threads, withDefaults, protocolVersion: protocolVersion)
                     {
                         LaunchSettings = CodexProfileConfiguration.ReadModelSettings(store.ReadEffectiveConfiguration(revision)),
                         RolloutDirectory = durableRollouts ? workspace.SessionsDirectory : null,
@@ -1355,8 +1387,8 @@ public sealed class CodexAppServerMultiplexerTests
                         (id, current) => current.HasExited ? Start(id) : current));
                 }, workerCapacity: 2,
                 startWorkspaceReader: workspaceConfigRpc is null ? null : (_, _) =>
-                    Task.FromResult<ICodexMultiplexerProcess>(new NativeFixture(Guid.Empty, Threads, false, workspaceConfigRpc)),
-                draftTimeProvider: draftTimeProvider);
+                    Task.FromResult<ICodexMultiplexerProcess>(new NativeFixture(Guid.Empty, Threads, false, workspaceConfigRpc, protocolVersion)),
+                draftTimeProvider: draftTimeProvider, protocolVersion: protocolVersion);
         }
 
         public async Task<DesktopFixture> OpenDesktopAsync(SendBarrier? barrier = null)
@@ -1382,7 +1414,7 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     private sealed class NativeFixture(Guid profile, ConcurrentDictionary<Guid, Guid> threads, bool withDefaults,
-        Func<string, JsonElement, object>? workspaceConfigRpc = null) : ICodexMultiplexerProcess
+        Func<string, JsonElement, object>? workspaceConfigRpc = null, string protocolVersion = NativeVersion) : ICodexMultiplexerProcess
     {
         private readonly CancellationTokenSource _stop = new();
         private readonly SemaphoreSlim _send = new(1, 1);
@@ -1480,7 +1512,9 @@ public sealed class CodexAppServerMultiplexerTests
                     else if (method == "getAuthStatus") AuthParameters.Enqueue(parameters.Clone());
                     object result = method switch
                     {
-                        "initialize" => new { userAgent = "fixture/" + NativeVersion },
+                        "initialize" => new { userAgent = "fixture/" + protocolVersion },
+                        _ when workspaceConfigRpc is not null && (method.StartsWith("project/", StringComparison.Ordinal) ||
+                            method == "thread/metadata/update") => workspaceConfigRpc(method, parameters),
                         "thread/start" or "thread/read" or "thread/resume" when RolloutDirectory is { } rollouts => new
                         {
                             thread = new { id = thread, path = Path.Combine(rollouts, $"rollout-{thread:D}.jsonl"),
