@@ -44,6 +44,89 @@ public sealed class CodexProfileConfigurationTests
     }
 
     [Fact]
+    public void ApiTransportTomlOverridesOnlyTheBoundProvidersTimingSettings()
+    {
+        using var directory = new TemporaryDirectory();
+        var profile = new CodexProfileFiles(directory.Path, Guid.NewGuid(), hasApiCatalog: true);
+        profile.EnsureConfiguration();
+        var startup = TransportFixture(profile);
+        var source = File.ReadAllText(profile.ConfigurationPath) + """
+
+            [model_providers.fixture]
+            request_max_retries = 0
+            stream_max_retries = 4
+            stream_idle_timeout_ms = 12000
+            websocket_connect_timeout_ms = 3000
+            """;
+
+        var effective = CodexProfileConfiguration.Compose(profile, source, startup);
+        var route = CodexProfileConfiguration.ReadProviderDefinition(effective, "fixture");
+
+        Assert.Equal(0, route.GetProperty("request_max_retries").GetInt32());
+        Assert.Equal(4, route.GetProperty("stream_max_retries").GetInt32());
+        Assert.Equal(12000, route.GetProperty("stream_idle_timeout_ms").GetInt32());
+        Assert.Equal(3000, route.GetProperty("websocket_connect_timeout_ms").GetInt32());
+        Assert.Equal("https://example.test/v1", route.GetProperty("base_url").GetString());
+        Assert.Equal("--fixture", route.GetProperty("auth").GetProperty("args")[0].GetString());
+    }
+
+    [Theory]
+    [InlineData("[model_providers.other]\nrequest_max_retries = 1")]
+    [InlineData("[model_providers.fixture]\nrequest_max_retries = -1")]
+    [InlineData("[model_providers.fixture]\nstream_idle_timeout_ms = '12000'")]
+    [InlineData("[model_providers.fixture]\nbase_url = 'https://other.test/v1'")]
+    [InlineData("[model_providers.fixture.auth]\ncommand = 'other'")]
+    [InlineData("[model_providers.fixture.http_headers]\nAuthorization = 'fixture'")]
+    [InlineData("[model_providers.fixture]\nsupports_websockets = true")]
+    public void ApiTransportTomlCannotChangeRouteIdentityOrCapabilities(string transport)
+    {
+        using var directory = new TemporaryDirectory();
+        var profile = new CodexProfileFiles(directory.Path, Guid.NewGuid(), hasApiCatalog: true);
+        profile.EnsureConfiguration();
+        var source = File.ReadAllText(profile.ConfigurationPath) + "\n" + transport;
+        Assert.Throws<InvalidDataException>(() => CodexProfileConfiguration.Compose(profile, source, TransportFixture(profile)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NumericTransportMigrationKeepsExistingTomlAndDoesNotReplayRemovedSettings(bool hasExistingTable)
+    {
+        using var directory = new TemporaryDirectory();
+        var profile = new CodexProfileFiles(directory.Path, Guid.NewGuid(), hasApiCatalog: true);
+        profile.EnsureConfiguration();
+        var initial = File.ReadAllText(profile.ConfigurationPath);
+        if (hasExistingTable)
+            initial += "\n[model_providers.'fixture'] # Keep this comment\nrequest_max_retries = 0 # User value\n";
+        File.WriteAllText(profile.ConfigurationPath, initial);
+
+        var result = CodexLegacyModelDefaults.ImportTransport(profile, "fixture", 2, 4, 12000, null);
+        Assert.True(result.CompletedNow);
+        Assert.Equal(hasExistingTable ? new[] { "request_max_retries" } : Array.Empty<string>(), result.RetainedKeys);
+        var migrated = File.ReadAllText(profile.ConfigurationPath);
+        if (hasExistingTable) Assert.Contains("request_max_retries = 0 # User value", migrated);
+        var startup = TransportFixture(profile) with { Provider = TransportFixture(profile).Provider! with { RequestMaxRetries = null } };
+        var effective = CodexProfileConfiguration.Compose(profile, migrated, startup);
+        var route = CodexProfileConfiguration.ReadProviderDefinition(effective, "fixture");
+        Assert.Equal(hasExistingTable ? 0 : 2, route.GetProperty("request_max_retries").GetInt32());
+        Assert.Equal(4, route.GetProperty("stream_max_retries").GetInt32());
+        Assert.Equal(12000, route.GetProperty("stream_idle_timeout_ms").GetInt32());
+
+        File.WriteAllText(profile.ConfigurationPath, initial);
+        Assert.False(CodexLegacyModelDefaults.ImportTransport(profile, "fixture", 2, 4, 12000, null).CompletedNow);
+        Assert.Equal(initial, File.ReadAllText(profile.ConfigurationPath));
+    }
+
+    private static CodexIsolatedConfig TransportFixture(CodexProfileFiles profile) => new(
+        "fixture-model",
+        new CodexIsolatedProviderRoute("fixture", "Fixture", "https://example.test/v1", "responses", string.Empty,
+            RequestMaxRetries: 3)
+        {
+            CredentialCommand = new CodexCredentialCommand(System.IO.Path.Combine(profile.DirectoryPath, "fixture-broker"), ["--fixture"]),
+        },
+        CatalogPath: profile.CatalogPath);
+
+    [Fact]
     public void ApiCatalogKeepsExactEffortsAndSeparatesNativeUltraFromWireEffort()
     {
         var model = new CodexCatalogModel("same-slug", "Synthetic", ["minimal", "max", "ultra", "future-mode"],
@@ -104,15 +187,18 @@ public sealed class CodexProfileConfigurationTests
     }
 
     [Theory]
-    [InlineData("https://example.test/v1", "--expected-revision", true)]
-    [InlineData("https://other.test/v1", "--expected-revision", false)]
-    [InlineData("https://example.test/v1", "--other-revision", false)]
-    public void NativeApiReadbackConfirmsTheBoundEndpointAndBrokerArguments(string endpoint, string argument, bool matches)
+    [InlineData("https://example.test/v1", "--expected-revision", 4, true)]
+    [InlineData("https://other.test/v1", "--expected-revision", 4, false)]
+    [InlineData("https://example.test/v1", "--other-revision", 4, false)]
+    [InlineData("https://example.test/v1", "--expected-revision", 1, false)]
+    [InlineData("https://example.test/v1", "--expected-revision", null, false)]
+    public void NativeApiReadbackConfirmsEndpointBrokerArgumentsAndTransport(string endpoint, string argument, int? retries, bool matches)
     {
         const string snapshot = """
             [model_providers.fixture]
             base_url = "https://example.test/v1"
             wire_api = "responses"
+            stream_max_retries = 4
             [model_providers.fixture.auth]
             command = "fixture-broker"
             args = ["--expected-revision"]
@@ -126,6 +212,7 @@ public sealed class CodexProfileConfigurationTests
                 {
                     base_url = endpoint,
                     wire_api = "responses",
+                    stream_max_retries = retries,
                     requires_openai_auth = false,
                     auth = new { command = "fixture-broker", args = new[] { argument }, timeout_ms = 5000, cwd = "fixture" },
                 },

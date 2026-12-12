@@ -30,8 +30,19 @@ public sealed class CodexNativeProfileRefresh(
             return CodexProfileRevisionState.BindingChanged;
         }
 
-        var previous = CodexProfileConfiguration.ReadRevisionSettings(_store.ReadEffectiveConfiguration(applied));
-        var next = CodexProfileConfiguration.ReadRevisionSettings(_store.ReadEffectiveConfiguration(desired));
+        var appliedSnapshot = _store.ReadEffectiveConfiguration(applied);
+        var desiredSnapshot = _store.ReadEffectiveConfiguration(desired);
+        var providerId = CodexProfileConfiguration.ReadProvider(desiredSnapshot);
+        if (desired.CatalogPath is not null && !ConfigEquals(
+                CodexProfileConfiguration.ReadProviderDefinition(appliedSnapshot, providerId),
+                CodexProfileConfiguration.ReadProviderDefinition(desiredSnapshot, providerId)))
+        {
+            // A provider client can outlive a user-config reload. Do not claim to have refreshed it in place.
+            return CodexProfileRevisionState.RequiresNewDesktopSession;
+        }
+
+        var previous = CodexProfileConfiguration.ReadRevisionSettings(appliedSnapshot);
+        var next = CodexProfileConfiguration.ReadRevisionSettings(desiredSnapshot);
         var keys = previous.Keys.Union(next.Keys, StringComparer.Ordinal)
             .Where(key => !ConfigEquals(previous.GetValueOrDefault(key), next.GetValueOrDefault(key))).ToArray();
         if (keys.Length == 0) return CodexProfileRevisionState.Current;
@@ -104,6 +115,12 @@ public sealed class CodexNativeProfileRefresh(
                      "gateway_oauth", "aws", "credential_file", "project_id", "location", "http_headers", "env_http_headers", "query_params" })
         {
             if (!ConfigEquals(ReadField(expected, key), ReadField(observed, key))) return false;
+        }
+
+        foreach (var key in CodexProfileConfiguration.EditableProviderTransportKeys)
+        {
+            var setting = ReadField(expected, key);
+            if (setting.ValueKind != JsonValueKind.Undefined && !ConfigEquals(setting, ReadField(observed, key))) return false;
         }
 
         return new[] { "command", "args", "timeout_ms" }.All(key =>
