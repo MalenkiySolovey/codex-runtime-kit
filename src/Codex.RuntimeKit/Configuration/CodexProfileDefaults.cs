@@ -23,8 +23,18 @@ internal static class CodexProfileDefaults
         var updated = Edit(source, changes);
         if (source == updated) return expectedHash;
 
-        var encoded = Utf8.GetBytes(updated);
-        byte[] replacement = bom == 0 ? encoded : [.. Encoding.UTF8.Preamble, .. encoded];
+        return Replace(files, original, Encode(updated, bom != 0));
+    }
+
+    internal static byte[] Encode(string source, bool bom)
+    {
+        var bytes = Utf8.GetBytes(source);
+        return bom ? [.. Encoding.UTF8.Preamble, .. bytes] : bytes;
+    }
+
+    internal static string Replace(CodexProfileFiles files, byte[] original, byte[] replacement)
+    {
+        var path = files.ConfigurationPath;
         if (replacement.Length > MaximumConfigBytes) throw new InvalidDataException("Profile configuration is too large.");
         var stage = Path.Combine(files.DirectoryPath, $".defaults-{Guid.NewGuid():N}");
         var displaced = stage + ".previous";
@@ -94,7 +104,7 @@ internal static class CodexProfileDefaults
         return updated;
     }
 
-    private static byte[] Read(string path)
+    internal static byte[] Read(string path)
     {
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         if (file.Length > MaximumConfigBytes) throw new InvalidDataException("Profile configuration is too large.");
