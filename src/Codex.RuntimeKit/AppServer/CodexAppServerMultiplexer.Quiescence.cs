@@ -17,7 +17,7 @@ public sealed partial class CodexAppServerMultiplexer
         lock (_shutdownAdmission)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            if (_shutdownReserved || _admittedOperations != 0)
+            if (_shutdownReserved || _admittedOperations != 0 || HasSandboxSetup())
                 throw new CodexMultiplexerException("The managed Desktop has a request in progress, or is already closing.");
             _shutdownReserved = true;
         }

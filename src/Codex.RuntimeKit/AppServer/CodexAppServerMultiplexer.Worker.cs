@@ -63,7 +63,7 @@ public sealed partial class CodexAppServerMultiplexer
             get
             {
                 lock (_state) return _connected && _pending.Count == 0 && _executions.Count == 0 && _approvals.Count == 0 &&
-                    _migrationThreads.Count == 0;
+                    _migrationThreads.Count == 0 && !_host.HasSandboxSetup(this);
             }
         }
 
@@ -99,7 +99,7 @@ public sealed partial class CodexAppServerMultiplexer
         {
             lock (_state)
                 return _subscriptions.Keys.All(id => id == thread) && _executions.Count == 0 &&
-                    _approvals.Count == 0 &&
+                    _approvals.Count == 0 && !_host.HasSandboxSetup(this) &&
                     _pending.Values.All(request => request.Migration?.Thread == thread);
         }
 
@@ -412,6 +412,11 @@ public sealed partial class CodexAppServerMultiplexer
             if (method == "serverRequest/resolved")
             {
                 ResolveApproval(parameters, thread, frame);
+                return;
+            }
+            if (method == SandboxSetupCompleted)
+            {
+                _host.CompleteDesktopSandboxSetup(this, parameters);
                 return;
             }
             if (thread is null && packet.Length <= 64 * 1024 && IsVerifiedAccountNotification(method, parameters))

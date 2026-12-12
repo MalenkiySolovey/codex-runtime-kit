@@ -1224,6 +1224,31 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Fact]
+    public async Task WindowsSetupUsesTheStartupWorkerAndOnlyItsRealCompletion()
+    {
+        await using var fixture = new Fixture(protocolVersion: "0.177.1");
+        await using var desktop = await fixture.OpenDesktopAsync();
+        var left = fixture.Processes[fixture.A];
+        await fixture.Router.RequestAsync("model/list", profileId: fixture.B, cancellationToken: fixture.Token);
+        var right = fixture.Processes[fixture.B];
+        var args = new { mode = "unelevated" };
+        await Assert.ThrowsAsync<CodexMultiplexerException>(() => fixture.Router.RequestAsync("windowsSandbox/setupStart",
+            JsonSerializer.SerializeToElement(args), cancellationToken: fixture.Token));
+        Assert.Null(await desktop.TryCallAsync("windowsSandbox/setupStart", new { mode = "disabled" }));
+        Assert.True((await desktop.CallAsync("windowsSandbox/setupStart", args)).GetProperty("started").GetBoolean());
+        Assert.Null(await desktop.TryCallAsync("windowsSandbox/setupStart", args));
+        await right.EmitAsync("windowsSandbox/setupCompleted", new { mode = "unelevated", success = true });
+        await left.EmitAsync("windowsSandbox/setupCompleted", new { mode = "elevated", success = true });
+        await left.EmitAsync("windowsSandbox/setupCompleted", new { mode = "unelevated", success = false, error = "Fixture unsuccessful" });
+        var completed = Property(await desktop.ReadAsync(frame => ReadString(frame, "method") == "windowsSandbox/setupCompleted"), "params");
+        Assert.False(completed.GetProperty("success").GetBoolean());
+        Assert.Equal("Fixture unsuccessful", ReadString(completed, "error"));
+        Assert.True((await desktop.CallAsync("windowsSandbox/setupStart", args)).GetProperty("started").GetBoolean());
+        Assert.Equal(2, left.Methods.Count(method => method == "windowsSandbox/setupStart"));
+        Assert.DoesNotContain("windowsSandbox/setupStart", right.Methods);
+    }
+
+    [Fact]
     public async Task OnlyCurrentOfficialWorkerPublishesVerifiedAccountNotifications()
     {
         await using var fixture = new Fixture(extraProfiles: 1, officialProfiles: true);
@@ -1538,6 +1563,7 @@ public sealed class CodexAppServerMultiplexerTests
                     object result = method switch
                     {
                         "initialize" => new { userAgent = "fixture/" + protocolVersion },
+                        "windowsSandbox/setupStart" => new { started = true },
                         _ when workspaceConfigRpc is not null && (method.StartsWith("project/", StringComparison.Ordinal) ||
                             method == "thread/metadata/update") => workspaceConfigRpc(method, parameters),
                         "thread/start" or "thread/read" or "thread/resume" when RolloutDirectory is { } rollouts => new

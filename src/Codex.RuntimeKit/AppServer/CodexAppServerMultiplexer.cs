@@ -378,6 +378,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         Action<DesktopAccountPublication>? trackDesktopAccount, bool desktopAccountToken)
     {
         var fromDesktop = desktopConnection is not null;
+        if (method == SandboxSetupStart)
+            return await StartDesktopSandboxSetupAsync(parameters, desktopConnection, cancellationToken).ConfigureAwait(false);
         if (desktopConnection is { } connection && method == "config/batchWrite")
         {
             if (TryReadDesktopPreferenceEdits(parameters, out var preferences))
