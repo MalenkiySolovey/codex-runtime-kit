@@ -83,7 +83,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             return null;
         try
         {
-            return worker.RevisionReady.IsCompletedSuccessfully && !worker.Native.HasExited &&
+            return worker.IsRevisionReady && !worker.Native.HasExited &&
                 ReferenceEquals(worker, Volatile.Read(ref _worker)) ? worker.Revision.RevisionId : null;
         }
         catch (InvalidOperationException) { return null; } // The native process handle can close during retirement.
@@ -195,7 +195,7 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             if (_worker is not { } old || old.Revision.ProfileId != applied.ProfileId)
                 return CodexProfileRevisionState.RuntimeUnverified;
             if (old.Revision.RevisionId == desired.RevisionId)
-                return old.RevisionReady.IsCompletedSuccessfully
+                return old.IsRevisionReady
                     ? CodexProfileRevisionState.Current
                     : CodexProfileRevisionState.Pending;
             using var freeze = await old.Admission.TryAcquireReplacementAsync(
@@ -570,6 +570,8 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         public CodexDesktopBackendAdmission Admission { get; } = new();
         public TaskCompletionSource DesktopReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource DesktopModelView { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool IsRevisionReady => DesktopReady.Task.IsCompletedSuccessfully &&
+            (Revision.CatalogPath is null || DesktopModelView.Task.IsCompletedSuccessfully);
         public Task RevisionReady => Revision.CatalogPath is null ? DesktopReady.Task :
             Task.WhenAll(DesktopReady.Task, DesktopModelView.Task);
 
