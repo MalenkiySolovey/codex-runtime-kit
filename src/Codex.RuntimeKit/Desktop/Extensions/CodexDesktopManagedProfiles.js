@@ -67,7 +67,7 @@
   function readAppScope(require) {
     if (!usesScopeRegistry) return require('bB0J').lv()?.scope;
     // The verified Work renderer registers AppScope in the editor's React ancestry.
-    const editor = one('main [data-codex-composer][contenteditable=true]');
+    const editor = one('main [data-codex-composer][contenteditable]');
     const root = fiber(editor);
     const appScope = require('OWtl').u;
     const { Rf: registry } = require('wcOc');
@@ -169,7 +169,7 @@
     const localScope = local && conversations.length >= 2 && conversations.every(id => id === conversations[0]);
     const threadId = route?.threadId ?? (localScope ? conversations[0] : null);
     if (threadId) return { bar, key: route?.key ?? threadId, threadId };
-    if ((!route && !localScope) || drafts.size !== 1) return null;
+    if (editor.getAttribute('contenteditable') !== 'true' || (!route && !localScope) || drafts.size !== 1) return null;
     const [draftId] = drafts;
     return { bar, key: 'draft-' + draftId, threadId: null, draftId };
   }
@@ -250,6 +250,12 @@
     node.setAttribute('aria-label', scope === 'global' ? text('Default connection', 'Подключение по умолчанию')
       : text('Chat connection', 'Подключение чата'));
     node.addEventListener('close', () => { if (dialog?.node === node) closeDialog(); }, { once: true });
+    node.addEventListener('click', event => {
+      if (event.target !== node) return;
+      const bounds = node.getBoundingClientRect();
+      if (event.clientX < bounds.left || event.clientX > bounds.right ||
+          event.clientY < bounds.top || event.clientY > bounds.bottom) closeDialog();
+    });
     // Keep both halves of Escape inside the picker so the host cannot refocus its composer after close.
     let escapePressed = false;
     node.addEventListener('keydown', event => {
@@ -270,11 +276,21 @@
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
     status.className = 'my-2 text-xs';
+    const filter = document.createElement('input');
+    filter.type = 'search';
+    filter.placeholder = text('Search this page', 'Поиск на этой странице');
+    filter.setAttribute('aria-label', filter.placeholder);
+    filter.className = 'mb-2 block w-full rounded-md border p-2 bg-token-bg-primary text-token-text-primary';
+    filter.addEventListener('input', renderDialog);
     const list = document.createElement('select');
     list.size = 7;
     list.setAttribute('aria-label', text('Available connections', 'Доступные подключения'));
     list.className = 'block w-full rounded border p-1';
     list.addEventListener('dblclick', () => apply.click());
+    list.addEventListener('change', renderDialog);
+    list.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); apply.click(); }
+    });
     const nav = document.createElement('div');
     nav.className = 'my-2 flex flex-wrap gap-2';
     const previous = makeButton(text('Previous', 'Назад'), () => submit('page', { page: state.page - 1 }));
@@ -308,16 +324,21 @@
         submit('draft', { profile: null, viewKey: currentView.key });
     });
     const close = makeButton(text('Close', 'Закрыть'), () => closeDialog());
-    nav.append(apply, files, defaults, followDefault, close);
+    const advanced = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = text('More actions', 'Дополнительные действия');
+    summary.className = 'cursor-pointer text-xs';
+    advanced.append(summary, files, defaults, followDefault);
+    nav.append(apply, close);
     const pages = document.createElement('div');
     pages.className = 'flex gap-2';
     pages.append(previous, next);
-    node.append(label, status, list, pages, nav);
+    node.append(label, status, filter, list, pages, nav, advanced);
     document.body.appendChild(node);
-    dialog = { node, opener, scope, status, list, previous, next, apply, files, defaults, followDefault, rendered: null };
+    dialog = { node, opener, scope, status, filter, list, previous, next, apply, files, defaults, followDefault, rendered: null };
     renderDialog();
     node.showModal();
-    list.focus();
+    filter.focus();
   }
 
   function showDefaults(settings) {
@@ -406,10 +427,12 @@
       'Allow the selected provider to receive this chat’s context on future requests? If a new session is needed, the original will be archived and this chat’s link will still work.',
       'Разрешить выбранному провайдеру получать контекст этого чата при последующих запросах? Если понадобится новая сессия, исходная будет архивирована, а ссылка на чат продолжит работать.');
     const name = document.createElement('strong');
-    name.textContent = label;
+    const unbound = !state.chatId;
+    name.textContent = (state.chatLabel || text('Unknown connection', 'Владелец неизвестен')) + ' → ' + label;
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
-    const confirm = makeButton(text('Change connection', 'Сменить подключение'), () => {
+    const confirm = makeButton(unbound ? text('Attach chat', 'Подключить чат')
+      : text('Change connection', 'Сменить подключение'), () => {
       if (dialog?.node !== node || dialog.requestId) return;
       const requestId = crypto.randomUUID();
       if (!submit('replace', { profile, viewKey: view.key, threadId: view.threadId, requestId })) return;
@@ -446,36 +469,56 @@
     }
     const configuration = dialog.scope === 'global' ? state.defaultConfiguration : state.chatConfiguration;
     const statusText = ({
-      Current: text('Configuration verified', 'Конфигурация проверена'),
+      Current: text('Local configuration checked; connection readiness is separate.',
+        'Локальная конфигурация проверена. Это не подтверждает готовность подключения.'),
       Pending: text('Configuration applies when idle', 'Конфигурация применится после завершения работы'),
       InvalidSource: text('Check config.toml', 'Проверьте config.toml'),
       BindingChanged: text('Connection changed', 'Подключение изменилось'),
       RuntimeUnverified: text('Connection is unverified', 'Подключение не подтверждено'),
     })[configuration];
+    const existing = dialog.scope === 'chat' && currentView?.threadId;
+    const hint = existing && state.busy ? text('Finish the active turn before changing this connection.',
+      'Дождитесь завершения активного хода, прежде чем менять подключение.') : existing && !state.chatId ? text(
+      'The original connection is unknown. This chat is read-only until you choose a connection and confirm attachment.',
+      'Исходное подключение неизвестно. Чат доступен только для чтения, пока вы не выберете подключение и не подтвердите присоединение.') : '';
     setLabel(dialog.status, dialog.defaultsError || (dialog.defaultsRequestId ? text('Loading settings…', 'Загрузка настроек…') :
       state.message) || (state.total === 0 ? text(
       'Enable a connection in Control Center to start new work.',
-      'Включите подключение в Control Center, чтобы начать новую задачу.') : statusText || ''));
+      'Включите подключение в Control Center, чтобы начать новую задачу.') : hint || statusText || ''));
     if (!dialog.list) return;
     const selected = dialog.scope === 'global' ? state.defaultId : state.chatId;
-    const signature = JSON.stringify([state.profiles, selected]);
+    const filter = dialog.filter.value.trim().toLocaleLowerCase();
+    const signature = JSON.stringify([state.profiles, selected, filter]);
     if (dialog.rendered !== signature) {
-      const current = dialog.list.value || selected;
-      const options = state.profiles.map(profile => {
-        const option = document.createElement('option');
-        option.value = profile.id;
-        const availability = profile.available ? '' : text(' · unavailable', ' · недоступно');
-        option.textContent = profile.label + (profile.api ? ' · API' : ' · ChatGPT') + availability;
-        option.disabled = !profile.available;
-        return option;
+      const selectedChanged = dialog.selected !== selected;
+      const current = selectedChanged ? selected : dialog.list.value || selected;
+      const matching = state.profiles.filter(profile => profile.label.toLocaleLowerCase().includes(filter));
+      const groups = [false, true].flatMap(api => {
+        const profiles = matching.filter(profile => profile.api === api);
+        if (!profiles.length) return [];
+        const group = document.createElement('optgroup');
+        group.label = api ? text('API providers', 'API-провайдеры') : text('ChatGPT accounts', 'Аккаунты ChatGPT');
+        for (const profile of profiles) {
+          const option = document.createElement('option');
+          option.value = profile.id;
+          option.textContent = (selected === profile.id ? '✓ ' : '') + profile.label +
+            (profile.available ? '' : text(' · unavailable', ' · недоступно'));
+          option.disabled = !profile.available;
+          group.append(option);
+        }
+        return [group];
       });
-      dialog.list.replaceChildren(...options);
-      if (current) dialog.list.value = current;
+      dialog.list.replaceChildren(...groups);
+      dialog.list.value = current || '';
+      dialog.selected = selected;
       dialog.rendered = signature;
     }
     dialog.previous.hidden = state.page === 0;
     dialog.next.hidden = !state.more;
-    dialog.apply.disabled = state.total === 0 || (dialog.scope !== 'global' && state.busy);
+    const choice = dialog.list.selectedOptions[0];
+    dialog.apply.disabled = !choice || choice.disabled || (dialog.scope !== 'global' && state.busy);
+    setLabel(dialog.apply, existing ? (state.chatId ? text('Continue', 'Продолжить')
+      : text('Attach chat…', 'Подключить чат…')) : text('Select', 'Выбрать'));
     const actionable = profileActionScope(dialog.scope) !== null;
     dialog.files.disabled = !actionable;
     dialog.defaults.disabled = !actionable || !!dialog.defaultsRequestId;
@@ -546,7 +589,9 @@
         composer.setAttribute(marker, 'chat');
       }
       const relevant = view.key === state.viewKey && view.threadId === state.threadId;
-      setLabel(composer, text('Chat', 'Чат') + ': ' + (relevant && state.chatLabel
+      composer.setAttribute('aria-haspopup', 'dialog');
+      setLabel(composer, text('Chat', 'Чат') + ': ' + (relevant && view.threadId && !state.chatId
+        ? text('Attach connection', 'Подключить чат') : relevant && state.chatLabel
         ? state.chatLabel : text('Choose connection', 'Выбрать подключение')));
       composer.disabled = !relevant || !!view.draftId && !(draftManager && draftManager.forHost === managedForHost);
       move(composer, view.bar);
