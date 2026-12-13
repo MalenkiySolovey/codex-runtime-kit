@@ -10,6 +10,27 @@ namespace Codex.RuntimeKit.Tests;
 public sealed class CodexDesktopThreadScopeTests
 {
     [Fact]
+    public void RejectedConfigurationReportsOnlyRecognizedKeysAndJsonKinds()
+    {
+        using var directory = new TemporaryDirectory();
+        using var scope = new CodexDesktopThreadScope(new(new(directory.Path)), Revision(Guid.NewGuid()),
+            "openai", null, Guid.NewGuid(), multiplexed: true, hasComposerFeatureConfig: true);
+        static JsonElement Frame(string field) => JsonSerializer.SerializeToElement(new
+        {
+            id = 1,
+            method = "thread/start",
+            @params = new { config = new Dictionary<string, string> { [field] = "private-fixture-value" } },
+        });
+
+        Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride,
+            scope.CheckAdmission(Frame("windows.sandbox"), out var known));
+        Assert.Equal("windows.sandbox:String", known);
+        Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride,
+            scope.CheckAdmission(Frame("private-fixture-key"), out var unknown));
+        Assert.Equal("unlisted:String", unknown);
+    }
+
+    [Fact]
     public void SharedWorkspaceAdmitsOnlyBoundThreadsAndRetainsTheActiveWriter()
     {
         using var directory = new TemporaryDirectory();

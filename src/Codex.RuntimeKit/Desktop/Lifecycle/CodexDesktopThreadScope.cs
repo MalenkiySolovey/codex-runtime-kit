@@ -60,8 +60,11 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
 
     public bool TryAdmit(JsonElement frame, Guid connection = default) => CheckAdmission(frame, connection) == Admission.Accepted;
 
-    internal Admission CheckAdmission(JsonElement frame, Guid connection = default)
+    internal Admission CheckAdmission(JsonElement frame, Guid connection = default) => CheckAdmission(frame, out _, connection);
+
+    internal Admission CheckAdmission(JsonElement frame, out string? rejectedConfigField, Guid connection = default)
     {
+        rejectedConfigField = null;
         if (!frame.TryGetProperty("method", out var name)) return Admission.Accepted;
         var method = name.GetString();
         if (method is null || ProtectedMethods.Contains(method) ||
@@ -91,7 +94,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         if (validatesSelection)
         {
             if (!TryReadModelSelection(parameters, out selection)) return Admission.InvalidModelSelection;
-            var route = CheckBoundRoute(method, parameters, thread, ref selection);
+            var route = CheckBoundRoute(method, parameters, thread, ref selection, out rejectedConfigField);
             if (route != Admission.Accepted) return route;
             var model = CheckBoundModel(thread, method == "thread/resume", selection);
             if (model != Admission.Accepted) return model;
@@ -352,8 +355,10 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         _ => false,
     });
 
-    private Admission CheckBoundRoute(string method, JsonElement parameters, Guid? thread, ref ModelSelection selection)
+    private Admission CheckBoundRoute(string method, JsonElement parameters, Guid? thread, ref ModelSelection selection,
+        out string? rejectedConfigField)
     {
+        rejectedConfigField = null;
         if (parameters.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return Admission.Accepted;
         if (parameters.ValueKind != JsonValueKind.Object) return Admission.InvalidParameters;
         if (parameters.TryGetProperty("history", out var history) && history.ValueKind != JsonValueKind.Null)
@@ -366,13 +371,18 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         if (config.ValueKind != JsonValueKind.Object) return Admission.InvalidConfiguration;
         foreach (var property in config.EnumerateObject())
         {
-            if (!IsThreadPreparation(method)) return Admission.ConfigurationOverride;
+            if (!IsThreadPreparation(method))
+            {
+                rejectedConfigField = DescribeConfigField(property);
+                return Admission.ConfigurationOverride;
+            }
             if (IsDesktopPolicyOverride(property) || IsNativeComposerFeature(property)) continue;
             // The Store host sends this opt-out when it cannot read the connector's approval configuration.
             if (hasBrowserToolConfig && property is { Name: "apps.connector_openai_olympic.enabled", Value.ValueKind: JsonValueKind.False })
                 continue;
             if (property.Name != ConfiguredEffort)
             {
+                rejectedConfigField = DescribeConfigField(property);
                 return property.Name switch
                 {
                     "tools.experimental_request_user_input.enabled" => Admission.RequestUserInputToolOverride,
@@ -382,11 +392,34 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             }
             if (property.Value.ValueKind != JsonValueKind.String ||
                 property.Value.GetString() is not { Length: > 0 } configured || selection.Effort is not null && selection.Effort != configured)
+            {
+                rejectedConfigField = DescribeConfigField(property);
                 return Admission.InvalidConfiguredEffort;
+            }
             selection = selection with { Effort = configured };
         }
 
         return Admission.Accepted;
+    }
+
+    private static string DescribeConfigField(JsonProperty property)
+    {
+        // Names can be user-supplied too. Only fixed protocol keys are safe to include in the Desktop log.
+        var name = property.Name switch
+        {
+            ConfiguredEffort or "model" or "model_provider" or "model_catalog_json" or "review_model" or
+            "approval_policy" or "approvals_reviewer" or "sandbox_mode" or "sandbox_workspace_write" or
+            "windows.sandbox" or "service_tier" or "web_search" or "cwd" or "default_permissions" or
+            "features.executor_capability_discovery_v2" or "features.current_time_reminder.enabled" or
+            "features.goals" or "features.multi_agent" or "features.multi_agent_v2.wait_agent_enabled" or
+            "features.orchestrator_skills" or "features.send_message_to_user_async" or
+            "features.code_mode.direct_only_tool_namespaces" or "memories.generate_memories" or "memories.use_memories" or
+            "memories.version" or "memories.dual_write" or "thread_unload_delay_secs" or "features.async_compaction" or
+            "apps.connector_openai_pages.tools" or "apps.connector_openai_olympic.enabled" or "mcp_servers.node_repl" or
+            "tools.experimental_request_user_input.enabled" => property.Name,
+            _ => "unlisted",
+        };
+        return $"{name}:{property.Value.ValueKind}";
     }
 
     private void RememberNativeRollout(Guid threadId, JsonElement result)
