@@ -338,7 +338,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
 
     private async Task<JsonElement> RouteAsync(string method, JsonElement parameters, Guid? explicitProfile, Guid? contextThread,
         CancellationToken cancellationToken, Action<CodexThreadBinding>? trackDesktopOwner = null, Guid? desktopConnection = null,
-        Action<DesktopAccountPublication>? trackDesktopAccount = null, bool desktopAccountToken = false)
+        Action<DesktopAccountPublication>? trackDesktopAccount = null, bool desktopAccountToken = false,
+        bool desktopRoutingRequirements = false)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         using var shutdownAdmission = EnterShutdownAdmission();
@@ -356,7 +357,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                 {
                     if (method == "thread/list") await RecoverLogicalListingOnStartAsync(lifetime.Token).ConfigureAwait(false);
                     return await AdmitAsync(method, parameters, explicitProfile, contextThread, lifetime.Token, trackDesktopOwner,
-                        desktopConnection, trackDesktopAccount, desktopAccountToken).ConfigureAwait(false);
+                        desktopConnection, trackDesktopAccount, desktopAccountToken, desktopRoutingRequirements).ConfigureAwait(false);
                 }
                 finally { _logicalViewGate.Release(); }
             }
@@ -370,14 +371,14 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                 throw new CodexMultiplexerException("The chat changed during recovery. Review its current connection before retrying.");
             }
             return await AdmitAsync(method, parameters, explicitProfile, contextThread, cancellationToken, trackDesktopOwner, desktopConnection,
-                trackDesktopAccount, desktopAccountToken).ConfigureAwait(false);
+                trackDesktopAccount, desktopAccountToken, desktopRoutingRequirements).ConfigureAwait(false);
         }
         finally { _admissions.Release(); }
     }
 
     private async Task<JsonElement> AdmitAsync(string method, JsonElement parameters, Guid? explicitProfile, Guid? contextThread,
         CancellationToken cancellationToken, Action<CodexThreadBinding>? trackDesktopOwner, Guid? desktopConnection,
-        Action<DesktopAccountPublication>? trackDesktopAccount, bool desktopAccountToken)
+        Action<DesktopAccountPublication>? trackDesktopAccount, bool desktopAccountToken, bool desktopRoutingRequirements)
     {
         var fromDesktop = desktopConnection is not null;
         if (method == SandboxSetupStart)
@@ -398,7 +399,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         if (method == "thread/list") TranslateLogicalFilters(request);
         var draftStart = ClaimDesktopDraftStart(method, request, desktopConnection);
         var view = fromDesktop ? GetDesktopView() : default;
-        var accountView = fromDesktop && IsAccountPresentation(method);
+        var accountView = fromDesktop && (IsAccountPresentation(method) || desktopRoutingRequirements);
         if (accountView) trackDesktopAccount?.Invoke(new(view.AccountRevision, null, null));
         if (method == "thread/loaded/list")
             return await ListLoadedThreadsAsync(parameters, explicitProfile, cancellationToken).ConfigureAwait(false);
@@ -420,7 +421,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                     (fromDesktop ? view.DefaultProfile : DefaultProfileId));
                 break;
             case CodexRpcScope.Profile:
-                entry = ResolveView(method, explicitProfile, ref contextThread, fromDesktop, view, out routedBinding);
+                entry = ResolveView(explicitProfile, ref contextThread, fromDesktop, accountView, view, out routedBinding);
                 break;
             case CodexRpcScope.ThreadRead:
             case CodexRpcScope.Thread:
@@ -450,7 +451,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             if (draftStart is not null)
                 VerifyDesktopDraftStart(draftStart);
             else if (fromDesktop && scope is CodexRpcScope.NewThread or CodexRpcScope.Profile)
-                VerifyDesktopView(method, view);
+                VerifyDesktopView(accountView, view);
             if (routedBinding is { } owner)
             {
                 if (FindThreadOwner(owner.ThreadId) != owner)
@@ -509,7 +510,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                     responder = worker;
                     if (accountView)
                     {
-                        VerifyDesktopView(method, view);
+                        VerifyDesktopView(accountView, view);
                         trackDesktopAccount?.Invoke(new(view.AccountRevision, entry, worker));
                         allowOfficialDesktopToken = desktopAccountToken && entry.Id == view.DefaultProfile &&
                             entry.Profile.BindAuthorizationAsync is not null && worker.ProviderId == "openai" && !worker.AuthorizationRejected;
@@ -545,7 +546,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         var response = await AwaitResponseAsync(pending, lifetime.Token).ConfigureAwait(false);
         if (fromDesktop && scope == CodexRpcScope.Profile)
         {
-            VerifyDesktopView(method, view);
+            VerifyDesktopView(accountView, view);
             if (!ReferenceEquals(responder, Volatile.Read(ref entry.Worker)) ||
                 (routedBinding is { } binding && FindThreadOwner(binding.ThreadId) != binding))
                 throw new CodexMultiplexerException("The selected connection reloaded. Read its current profile view.");
@@ -633,15 +634,15 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         return (threads.ToArray(), ReadString(result, "nextCursor") is not null);
     }
 
-    private ProfileEntry ResolveView(string method, Guid? explicitProfile, ref Guid? contextThread, bool fromDesktop, DesktopView view,
-        out CodexThreadBinding? binding)
+    private ProfileEntry ResolveView(Guid? explicitProfile, ref Guid? contextThread, bool fromDesktop, bool accountView,
+        DesktopView view, out CodexThreadBinding? binding)
     {
         binding = null;
         var profile = explicitProfile ?? DefaultProfileId;
         if (fromDesktop)
         {
             profile = view.DefaultProfile;
-            if (!IsAccountPresentation(method))
+            if (!accountView)
             {
                 contextThread ??= view.Thread;
                 profile = view.DraftProfile ?? profile;
@@ -661,10 +662,10 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             return new(_defaultProfile, _desktopThread, _desktopDraftProfile, _desktopViewRevision, _accountViewRevision);
     }
 
-    private void VerifyDesktopView(string method, DesktopView captured)
+    private void VerifyDesktopView(bool accountView, DesktopView captured)
     {
         var current = GetDesktopView();
-        if (IsAccountPresentation(method) ? current.AccountRevision != captured.AccountRevision : current != captured)
+        if (accountView ? current.AccountRevision != captured.AccountRevision : current != captured)
             throw new CodexMultiplexerException("The active profile view changed. Read the current view.");
     }
 

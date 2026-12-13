@@ -10,12 +10,18 @@ public sealed partial class CodexAppServerMultiplexer
 
     internal static bool IsInternalDesktopAuthRead(string method, JsonElement id, JsonElement parameters)
     {
-        const string prefix = "desktop-auth:";
-        return method == "getAuthStatus" && id.ValueKind == JsonValueKind.String &&
-            id.GetString() is { } key && key.StartsWith(prefix, StringComparison.Ordinal) &&
-            Guid.TryParseExact(key.AsSpan(prefix.Length), "D", out var identity) && identity != Guid.Empty &&
+        return method == "getAuthStatus" && HasInternalRequestId(id, "desktop-auth:") &&
             Property(parameters, "includeToken").ValueKind == JsonValueKind.True;
     }
+
+    // The December host's workspace discovery sends {} alongside account/read. Editor reads omit params.
+    private static bool IsInternalDesktopRoutingRequirementsRead(string method, JsonElement id, JsonElement parameters) =>
+        method == "configRequirements/read" && HasInternalRequestId(id, "configRequirements/read:") &&
+        parameters.ValueKind == JsonValueKind.Object && !parameters.EnumerateObject().MoveNext();
+
+    private static bool HasInternalRequestId(JsonElement id, string prefix) =>
+        id.ValueKind == JsonValueKind.String && id.GetString() is { } key && key.StartsWith(prefix, StringComparison.Ordinal) &&
+        Guid.TryParseExact(key.AsSpan(prefix.Length), "D", out var identity) && identity != Guid.Empty;
 
     private sealed record DesktopAccountPublication(long Revision, ProfileEntry? Entry, Worker? Worker);
 

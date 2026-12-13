@@ -229,10 +229,12 @@ public sealed partial class CodexAppServerMultiplexer
                 var parameters = Property(frame, "params");
                 // Only the pinned, PID-verified Store App Server host owns the reserved internal request namespace.
                 // A normal RPC, renderer route or in-process consumer cannot opt into credential-bearing replies.
-                var desktopAccountToken = _verifiedInstalledDesktop && _host._protocolVersion == "0.177.1" &&
-                    IsInternalDesktopAuthRead(method, id, parameters);
+                var qualifiedHost = _verifiedInstalledDesktop && _host._protocolVersion == "0.177.1";
+                var desktopAccountToken = qualifiedHost && IsInternalDesktopAuthRead(method, id, parameters);
+                var desktopRoutingRequirements = qualifiedHost && IsInternalDesktopRoutingRequirementsRead(method, id, parameters);
                 var response = await _host.RouteAsync(method, parameters, null, null, _stop.Token,
-                    owner => routedOwner = owner, _id, publication => account = publication, desktopAccountToken).ConfigureAwait(false);
+                    owner => routedOwner = owner, _id, publication => account = publication, desktopAccountToken,
+                    desktopRoutingRequirements).ConfigureAwait(false);
                 lock (_state)
                 {
                     // Serialize the last owner check with the replacement notification, not just with the native RPC.

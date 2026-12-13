@@ -1223,6 +1223,37 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.All(worker.AuthParameters, p => Assert.False(p.GetProperty("refreshToken").GetBoolean()));
     }
 
+    [Theory]
+    [InlineData(true, "0.177.1", true)]
+    [InlineData(false, "0.177.1", false)]
+    [InlineData(true, NativeVersion, false)]
+    public async Task WorkspaceRoutingRequirementsFollowTheGlobalAccountOnlyForTheQualifiedDesktopRequest(
+        bool verifiedDesktop, string protocolVersion, bool expectsGlobal)
+    {
+        await using var fixture = new Fixture(officialProfiles: true, protocolVersion: protocolVersion);
+        await using var desktop = await fixture.OpenDesktopAsync(verifiedInstalledDesktop: verifiedDesktop);
+        var connection = Assert.IsType<Guid>(fixture.Router.GetDesktopStatus().ConnectionId);
+        fixture.Router.SetDesktopComposer(connection, fixture.Router.ReadAdmission().Revision, null, fixture.B);
+
+        const string method = "configRequirements/read";
+        var account = await desktop.CallAsync("account/read", new { refreshToken = false });
+        Assert.Equal(fixture.A.ToString("D"), ReadString(Property(account, "account"), "email"));
+
+        async Task ReadHostRequirementsAsync(object? parameters)
+        {
+            var id = $"{method}:{Guid.NewGuid():D}";
+            await desktop.SendAsync(new { id, method, @params = parameters });
+            var frame = await desktop.ReadAsync(message => ReadString(message, "id") == id);
+            Assert.Equal(JsonValueKind.Object, Property(frame, "result").ValueKind);
+        }
+
+        await ReadHostRequirementsAsync(new { });
+        await ReadHostRequirementsAsync(null);
+        await desktop.CallAsync(method, new { });
+        Assert.Equal(expectsGlobal ? 1 : 0, fixture.Processes[fixture.A].Methods.Count(value => value == method));
+        Assert.Equal(expectsGlobal ? 2 : 3, fixture.Processes[fixture.B].Methods.Count(value => value == method));
+    }
+
     [Fact]
     public async Task WindowsSetupUsesTheStartupWorkerAndOnlyItsRealCompletion()
     {
