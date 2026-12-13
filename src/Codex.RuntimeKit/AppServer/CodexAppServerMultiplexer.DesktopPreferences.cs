@@ -32,7 +32,7 @@ public sealed partial class CodexAppServerMultiplexer
             };
             if (!valid || parsed.Any(previous => previous.KeyPath == keyPath))
                 return false;
-            parsed.Add(new(keyPath, value));
+            parsed.Add(new(keyPath, "replace", value));
         }
         edits = parsed.ToArray();
         return true;
@@ -47,7 +47,7 @@ public sealed partial class CodexAppServerMultiplexer
     }
 
     private Task<JsonElement> WriteDesktopPreferencesAsync(Guid connection, DesktopPreferenceEdit[] edits,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Action? verifyWrite = null)
     {
         var path = Path.Combine(_workspace.RootDirectory, "config.toml");
         return WithWorkspaceReaderAsync(async (control, token) =>
@@ -57,6 +57,7 @@ public sealed partial class CodexAppServerMultiplexer
             token.ThrowIfCancellationRequested();
             if (!OwnsDesktopConnection(connection))
                 throw new CodexMultiplexerException("The Desktop preference request no longer owns this session.");
+            verifyWrite?.Invoke();
 
             // This is the native user config layer of the credential-free workspace process.
             // Set the revision here and keep application-level edits out of running threads.
@@ -65,7 +66,7 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 saved = await control.RequestAsync("config/batchWrite", new
                 {
-                    edits = edits.Select(edit => new { keyPath = edit.KeyPath, mergeStrategy = "replace", value = edit.Value }),
+                    edits = edits.Select(edit => new { keyPath = edit.KeyPath, mergeStrategy = edit.MergeStrategy, value = edit.Value }),
                     expectedVersion = original.GetProperty("version").GetString(),
                     reloadUserConfig = false,
                 }, cancellationToken: token).ConfigureAwait(false);
@@ -77,14 +78,19 @@ public sealed partial class CodexAppServerMultiplexer
             }
 
             if (ReadString(saved, "status") is not ("ok" or "okOverridden") ||
+                verifyWrite is not null && ReadString(saved, "status") != "ok" ||
                 !IsDesktopConfigPath(path, ReadString(saved, "filePath")) ||
                 ReadString(saved, "version") is not { Length: > 0 } savedVersion)
                 throw new CodexMultiplexerException("The native Desktop preference write could not be verified.");
 
             var current = await ReadDesktopUserConfigAsync(control, path, token).ConfigureAwait(false);
-            var desktop = Property(Property(current, "config"), "desktop");
             if (ReadString(current, "version") != savedVersion ||
-                edits.Any(edit => !MatchesDesktopPreference(edit.Value, Property(desktop, edit.KeyPath["desktop.".Length..]))))
+                edits.Any(edit =>
+                {
+                    var dot = edit.KeyPath.IndexOf('.');
+                    var table = Property(Property(current, "config"), edit.KeyPath[..dot]);
+                    return !MatchesDesktopPreference(edit.Value, Property(table, edit.KeyPath[(dot + 1)..]));
+                }))
                 throw new CodexMultiplexerException("The Desktop preferences could not be read back. Refresh them before retrying.");
 
             return JsonSerializer.SerializeToElement(new { result = saved });
@@ -124,5 +130,5 @@ public sealed partial class CodexAppServerMultiplexer
         return string.Equals(expected, reported, StringComparison.OrdinalIgnoreCase);
     }
 
-    private readonly record struct DesktopPreferenceEdit(string KeyPath, JsonElement Value);
+    private readonly record struct DesktopPreferenceEdit(string KeyPath, string MergeStrategy, JsonElement Value);
 }

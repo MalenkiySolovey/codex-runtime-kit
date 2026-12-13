@@ -9,8 +9,10 @@ public sealed partial class CodexAppServerMultiplexer
     private const string SandboxSetupStart = "windowsSandbox/setupStart";
     private const string SandboxSetupCompleted = "windowsSandbox/setupCompleted";
     private SandboxSetup? _sandboxSetup;
+    private CompletedSandboxSetup? _completedSandboxSetup;
 
-    private sealed record SandboxSetup(DesktopClient Desktop, Worker Worker, string Mode);
+    private sealed record SandboxSetup(DesktopClient Desktop, Worker Worker, string Mode, long AccountRevision);
+    private sealed record CompletedSandboxSetup(SandboxSetup Setup, long CompletedAt);
 
     private bool HasSandboxSetup(Worker? worker = null) => Volatile.Read(ref _sandboxSetup) is { } setup &&
         (worker is null || ReferenceEquals(worker, setup.Worker)) && !setup.Worker.Native.HasExited;
@@ -35,7 +37,8 @@ public sealed partial class CodexAppServerMultiplexer
 
         // Just like windowsSandbox/readiness, use the startup connection's configuration,
         // never the active editor's transient draft choice. Sandbox resources live in the shared managed home.
-        var entry = GetProfile(DefaultProfileId);
+        var view = GetDesktopView();
+        var entry = GetProfile(view.DefaultProfile);
         await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         Task<JsonElement> result;
         SandboxSetup setup;
@@ -45,13 +48,15 @@ public sealed partial class CodexAppServerMultiplexer
             RequireEnabled(entry.Id);
             await entry.PrepareAsync(cancellationToken).ConfigureAwait(false);
             var worker = await GetWorkerAsync(entry, cancellationToken).ConfigureAwait(false);
-            if (DefaultProfileId != entry.Id || desktop.IsClosing || !ReferenceEquals(Volatile.Read(ref _desktop), desktop))
+            if (GetDesktopView().AccountRevision != view.AccountRevision || desktop.IsClosing ||
+                !ReferenceEquals(Volatile.Read(ref _desktop), desktop))
                 throw new CodexMultiplexerException("The Desktop startup connection changed before Windows setup.");
-            setup = new(desktop, worker, mode);
+            setup = new(desktop, worker, mode, view.AccountRevision);
             var previous = Volatile.Read(ref _sandboxSetup);
             if (previous is not null && !previous.Worker.Native.HasExited ||
                 Interlocked.CompareExchange(ref _sandboxSetup, setup, previous) != previous)
                 throw new CodexMultiplexerException("Windows setup is already in progress or has no confirmed result.");
+            Volatile.Write(ref _completedSandboxSetup, null);
             // If the transport fails after admission, do not retry while the owning worker may still be provisioning.
             result = await worker.SendRequestAsync(SandboxSetupStart, PrepareParameters(SandboxSetupStart, parameters),
                 null, CodexRpcScope.Workspace, null, cancellationToken).ConfigureAwait(false);
@@ -74,7 +79,47 @@ public sealed partial class CodexAppServerMultiplexer
             parameters.EnumerateObject().Any(field => field.Name is not ("mode" or "success" or "error")) ||
             Interlocked.CompareExchange(ref _sandboxSetup, null, setup) != setup) return;
         if (ReferenceEquals(Volatile.Read(ref _desktop), setup.Desktop))
+        {
+            if (Property(parameters, "success").ValueKind == JsonValueKind.True)
+                Volatile.Write(ref _completedSandboxSetup, new(setup, TimeProvider.System.GetTimestamp()));
             setup.Desktop.Publish(JsonSerializer.SerializeToElement(new { method = SandboxSetupCompleted, @params = parameters }), null);
+        }
         SignalIdleBoundary(worker.Revision.ProfileId);
+    }
+
+    private static bool TryReadSandboxSetupEdit(JsonElement parameters, out DesktopPreferenceEdit edit)
+    {
+        edit = default;
+        if (parameters.ValueKind != JsonValueKind.Object ||
+            parameters.EnumerateObject().Any(field => field.Name != "edits" &&
+                (field.Name is not ("filePath" or "expectedVersion") || field.Value.ValueKind != JsonValueKind.Null)) ||
+            Property(parameters, "edits") is not { ValueKind: JsonValueKind.Array } edits || edits.GetArrayLength() != 1)
+            return false;
+        var requested = edits[0];
+        if (requested.ValueKind != JsonValueKind.Object || requested.EnumerateObject().Count() != 3 ||
+            ReadString(requested, "keyPath") != "windows.sandbox" || ReadString(requested, "mergeStrategy") != "upsert" ||
+            ReadString(requested, "value") is not ("elevated" or "unelevated")) return false;
+        edit = new("windows.sandbox", "upsert", requested.GetProperty("value"));
+        return true;
+    }
+
+    private Task<JsonElement> WriteDesktopSandboxModeAsync(Guid connection, DesktopPreferenceEdit edit,
+        CancellationToken cancellationToken)
+    {
+        var completion = Volatile.Read(ref _completedSandboxSetup);
+        if (completion is null || completion.Setup.Desktop.Id != connection || !edit.Value.ValueEquals(completion.Setup.Mode))
+            throw new CodexMultiplexerException("Run Windows setup successfully before saving its mode.");
+
+        return WriteDesktopPreferencesAsync(connection, [edit], cancellationToken, () =>
+        {
+            var setup = completion.Setup;
+            var profile = setup.Worker.Revision.ProfileId;
+            var view = GetDesktopView();
+            if (view.DefaultProfile != profile || view.AccountRevision != setup.AccountRevision || HasSandboxSetup() ||
+                TimeProvider.System.GetElapsedTime(completion.CompletedAt) > TimeSpan.FromMinutes(5) ||
+                !_profiles.TryGetValue(profile, out var entry) || !ReferenceEquals(Volatile.Read(ref entry.Worker), setup.Worker) ||
+                !setup.Worker.IsConnected || Interlocked.CompareExchange(ref _completedSandboxSetup, null, completion) != completion)
+                throw new CodexMultiplexerException("The Windows setup result is no longer current. Run setup before retrying.");
+        });
     }
 }

@@ -382,6 +382,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             return await StartDesktopSandboxSetupAsync(parameters, desktopConnection, cancellationToken).ConfigureAwait(false);
         if (desktopConnection is { } connection && method == "config/batchWrite")
         {
+            if (_protocolVersion == "0.177.1" && TryReadSandboxSetupEdit(parameters, out var sandboxEdit))
+                return await WriteDesktopSandboxModeAsync(connection, sandboxEdit, cancellationToken).ConfigureAwait(false);
             if (TryReadDesktopPreferenceEdits(parameters, out var preferences))
                 return await WriteDesktopPreferencesAsync(connection, preferences, cancellationToken).ConfigureAwait(false);
             return await ApplyDesktopDefaultsAsync(connection, parameters, cancellationToken).ConfigureAwait(false);

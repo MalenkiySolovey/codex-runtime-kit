@@ -1249,6 +1249,61 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Fact]
+    public async Task WindowsSetupPersistsOnlyTheModeConfirmedByTheCurrentStartupWorker()
+    {
+        var path = string.Empty;
+        var version = 0;
+        string? savedMode = null;
+        object WorkspaceConfig(string method, JsonElement parameters)
+        {
+            if (method == "config/read")
+                return new { layers = new[] { new {
+                    name = new { type = "user", file = path }, version = $"v{version}",
+                    config = new { windows = new { sandbox = savedMode } },
+                } } };
+
+            Assert.Equal("config/batchWrite", method);
+            Assert.Equal($"v{version}", ReadString(parameters, "expectedVersion"));
+            Assert.Equal(JsonValueKind.Undefined, Property(parameters, "filePath").ValueKind);
+            Assert.Equal(JsonValueKind.False, Property(parameters, "reloadUserConfig").ValueKind);
+            var edit = Assert.Single(parameters.GetProperty("edits").EnumerateArray());
+            Assert.Equal("windows.sandbox", ReadString(edit, "keyPath"));
+            Assert.Equal("upsert", ReadString(edit, "mergeStrategy"));
+            savedMode = ReadString(edit, "value");
+            return new { status = "ok", version = $"v{++version}", filePath = path };
+        }
+
+        await using var fixture = new Fixture(protocolVersion: "0.177.1", workspaceConfigRpc: WorkspaceConfig);
+        path = fixture.WorkspaceConfigPath;
+        await using var desktop = await fixture.OpenDesktopAsync();
+        await fixture.Router.RequestAsync("model/list", profileId: fixture.A, cancellationToken: fixture.Token);
+        var worker = fixture.Processes[fixture.A];
+        const string write = "config/batchWrite";
+        static object Edit(string mode) => new { keyPath = "windows.sandbox", value = mode, mergeStrategy = "upsert" };
+        static object Batch(string mode, string? path = null) => new { edits = new[] { Edit(mode) }, filePath = path, expectedVersion = (string?)null };
+        Assert.Null(await desktop.TryCallAsync(write, Batch("unelevated")));
+        const string setupStart = "windowsSandbox/setupStart";
+        const string completed = "windowsSandbox/setupCompleted";
+        var args = new { mode = "unelevated" };
+        await desktop.CallAsync(setupStart, args);
+        await worker.EmitAsync(completed, new { mode = "unelevated", success = false });
+        await desktop.ReadAsync(frame => ReadString(frame, "method") == completed);
+        Assert.Null(await desktop.TryCallAsync(write, Batch("unelevated")));
+        await desktop.CallAsync(setupStart, args);
+        await worker.EmitAsync(completed, new { mode = "unelevated", success = true });
+        await desktop.ReadAsync(frame => ReadString(frame, "method") == completed);
+        Assert.Null(await desktop.TryCallAsync(write, Batch("elevated")));
+        Assert.Null(await desktop.TryCallAsync(write, Batch("disabled")));
+        Assert.Null(await desktop.TryCallAsync(write, Batch("unelevated", path)));
+        Assert.Equal(0, version);
+        Assert.Equal("v1", ReadString(await desktop.CallAsync(write, Batch("unelevated")), "version"));
+        Assert.Equal("unelevated", savedMode);
+        Assert.Null(await desktop.TryCallAsync(write, Batch("unelevated")));
+        Assert.Equal(1, version);
+        Assert.DoesNotContain(write, worker.Methods);
+    }
+
+    [Fact]
     public async Task OnlyCurrentOfficialWorkerPublishesVerifiedAccountNotifications()
     {
         await using var fixture = new Fixture(extraProfiles: 1, officialProfiles: true);
