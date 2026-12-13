@@ -313,9 +313,11 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
             var configuration = store.ReadEffectiveConfiguration(revision);
             var model = CodexProfileConfiguration.ReadModelSettings(configuration).Model;
             var provider = CodexProfileConfiguration.ReadProvider(configuration);
-            var qualifiedComposer = CodexManagedDesktopRecipe.For(_installation.Version) is { HasComposerFeatureConfig: true };
+            var recipe = CodexManagedDesktopRecipe.For(_installation.Version);
             return new(native, new(_bindings, revision, provider, model, Guid.NewGuid(),
-                hasBrowserToolConfig: qualifiedComposer, hasComposerFeatureConfig: qualifiedComposer), revision, model);
+                hasBrowserToolConfig: recipe is { HasComposerFeatureConfig: true },
+                hasComposerFeatureConfig: recipe is { HasComposerFeatureConfig: true },
+                discardStableComposerGuardianFlags: recipe is { DiscardStableComposerGuardianFlags: true }), revision, model);
         }
         catch
         {

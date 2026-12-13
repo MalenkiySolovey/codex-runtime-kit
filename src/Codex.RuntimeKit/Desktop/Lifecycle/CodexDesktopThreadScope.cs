@@ -9,7 +9,7 @@ namespace Codex.RuntimeKit.Desktop.Lifecycle;
 /// <summary>Admits one profile's native threads on an owned Desktop connection.</summary>
 internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, CodexProfileRevision revision,
     string providerId, string? defaultModel, Guid workerId, bool multiplexed = false, bool hasBrowserToolConfig = false,
-    bool hasComposerFeatureConfig = false) : IDisposable
+    bool hasComposerFeatureConfig = false, bool discardStableComposerGuardianFlags = false) : IDisposable
 {
     internal enum Admission
     {
@@ -321,6 +321,13 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         "mcp_servers.cua_repl" or "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled_tools" or
         "apps.connector_openai_pages.tools" or "features.request_permissions_tool" ||
         hasBrowserToolConfig && property is { Name: "mcp_servers.node_repl", Value.ValueKind: JsonValueKind.Object } ||
+        // Store 26.1209.2770 supplies these booleans even without a user-selected override.
+        // Strip them like the other Desktop approval hints: the worker owns the effective policy.
+        discardStableComposerGuardianFlags && property is
+        {
+            Name: "features.guardian_audio_transcription" or "features.guardian_denial_reconsideration",
+            Value.ValueKind: JsonValueKind.True or JsonValueKind.False,
+        } ||
         hasComposerFeatureConfig && (property switch
         {
             { Name: "mcp_servers.artifact_session", Value.ValueKind: JsonValueKind.Object } => true,
@@ -412,6 +419,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             "windows.sandbox" or "service_tier" or "web_search" or "cwd" or "default_permissions" or
             "features.executor_capability_discovery_v2" or "features.current_time_reminder.enabled" or
             "features.goals" or "features.multi_agent" or "features.multi_agent_v2.wait_agent_enabled" or
+            "features.guardian_audio_transcription" or "features.guardian_denial_reconsideration" or
             "features.orchestrator_skills" or "features.send_message_to_user_async" or
             "features.code_mode.direct_only_tool_namespaces" or "memories.generate_memories" or "memories.use_memories" or
             "memories.version" or "memories.dual_write" or "thread_unload_delay_secs" or "features.async_compaction" or

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Codex.RuntimeKit.Configuration;
+using Codex.RuntimeKit.Desktop.Compatibility;
 using Codex.RuntimeKit.Desktop.Lifecycle;
 using Codex.RuntimeKit.Lifecycle;
 using Codex.RuntimeKit.Tests.TestSupport;
@@ -9,6 +10,52 @@ namespace Codex.RuntimeKit.Tests;
 
 public sealed class CodexDesktopThreadScopeTests
 {
+    [Fact]
+    public void StableStoreComposerGuardianHintsAreDiscardedWithoutChangingWorkerPolicy()
+    {
+        using var directory = new TemporaryDirectory();
+        var parameters = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "TestData",
+            "store-26.1209.2770-thread-start.json")))!["params"]!.AsObject();
+        parameters["cwd"] = directory.Path;
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        var revision = Revision(Guid.NewGuid());
+        CodexDesktopThreadScope Scope(Version version)
+        {
+            var recipe = CodexManagedDesktopRecipe.For(version)!;
+            return new(bindings, revision, "fixture", "api-fixture", Guid.NewGuid(), multiplexed: true,
+                hasComposerFeatureConfig: recipe.HasComposerFeatureConfig,
+                discardStableComposerGuardianFlags: recipe.DiscardStableComposerGuardianFlags);
+        }
+
+        const string audio = "features.guardian_audio_transcription";
+        const string reconsideration = "features.guardian_denial_reconsideration";
+        var frame = Request(1, "thread/start", parameters);
+        using var older = Scope(new(26, 1209, 2433, 0));
+        Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride, older.CheckAdmission(frame, out var rejected));
+        Assert.Equal(audio + ":True", rejected);
+
+        using var stable = Scope(new(26, 1209, 2770, 0));
+        Assert.True(stable.TryAdmit(frame));
+        using var forwarded = JsonDocument.Parse(stable.PrepareNativeRequest(frame, JsonSerializer.SerializeToUtf8Bytes(frame)));
+        var native = forwarded.RootElement.GetProperty("params");
+        var config = native.GetProperty("config");
+        Assert.False(config.TryGetProperty(audio, out _));
+        Assert.False(config.TryGetProperty(reconsideration, out _));
+        Assert.True(config.GetProperty("features.unified_image_budget").GetBoolean());
+        Assert.Equal("api-fixture", native.GetProperty("model").GetString());
+
+        var overrides = parameters["config"]!.AsObject();
+        overrides[reconsideration] = new JsonObject { ["enabled"] = true };
+        Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride,
+            stable.CheckAdmission(Request(2, "thread/start", parameters), out rejected));
+        Assert.Equal(reconsideration + ":Object", rejected);
+        overrides[reconsideration] = false;
+        overrides["sandbox_mode"] = "danger-full-access";
+        Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride,
+            stable.CheckAdmission(Request(3, "thread/start", parameters), out rejected));
+        Assert.Equal("sandbox_mode:String", rejected);
+    }
+
     [Fact]
     public void RejectedConfigurationReportsOnlyRecognizedKeysAndJsonKinds()
     {

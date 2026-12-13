@@ -1,0 +1,30 @@
+{
+  "id": 1,
+  "method": "thread/start",
+  "params": {
+    "cwd": "$FIXTURE_WORKSPACE",
+    "model": "api-fixture",
+    "modelProvider": null,
+    "serviceTier": null,
+    "config": {
+      "features.guardian_reuse_parent_compaction": true,
+      "features.apps_mcp_path_override": true,
+      "features.unified_image_budget": true,
+      "features.code_mode_tool_description_first": true,
+      "features.mcp_oauth_refresh_coordination": true,
+      "features.untrusted_as_tool_output": false,
+      "features.image_resize_notice": true,
+      "features.realtime_conversation": false,
+      "features.guardian_audio_transcription": true,
+      "features.guardian_denial_reconsideration": false
+    },
+    "approvalsReviewer": "user",
+    "personality": null,
+    "ephemeral": null,
+    "baseInstructions": null,
+    "threadSource": "user",
+    "mockExperimentalField": null,
+    "experimentalRawEvents": false,
+    "dynamicTools": null
+  }
+}
