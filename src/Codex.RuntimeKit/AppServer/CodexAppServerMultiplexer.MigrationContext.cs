@@ -267,8 +267,8 @@ public sealed partial class CodexAppServerMultiplexer
         }
 
         if (models.Where(row => row.Model == model).ToArray() is not [var selected] ||
-            ((media & MigrationMedia.Image) != 0 && !selected.InputModalities.Contains("image", StringComparer.Ordinal)) ||
-            ((media & MigrationMedia.Audio) != 0 && !selected.InputModalities.Contains("audio", StringComparer.Ordinal)))
+            ((media & MigrationMedia.Image) != 0 && selected.InputModalities?.Contains("image", StringComparer.Ordinal) != true) ||
+            ((media & MigrationMedia.Audio) != 0 && selected.InputModalities?.Contains("audio", StringComparer.Ordinal) != true))
             throw new CodexMultiplexerException(unsupported);
     }
 }

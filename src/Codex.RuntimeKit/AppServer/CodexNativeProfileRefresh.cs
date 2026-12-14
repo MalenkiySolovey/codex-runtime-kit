@@ -175,12 +175,27 @@ public sealed class CodexNativeProfileRefresh(
             if (native.Hidden != (policy is not ("list" or "visible")) ||
                 !entry.GetProperty("display_name").ValueEquals(native.DisplayName) ||
                 !expectedEfforts.SetEquals(native.Efforts.Select(option => option.Effort)) ||
-                entry.TryGetProperty("default_reasoning_level", out var defaultEffort) && !defaultEffort.ValueEquals(native.DefaultEffort))
+                entry.TryGetProperty("default_reasoning_level", out var defaultEffort) && !defaultEffort.ValueEquals(native.DefaultEffort) ||
+                !MatchesReportedModalities(entry, native.InputModalities))
             {
                 return false;
             }
         }
 
+        return true;
+    }
+
+    internal static bool MatchesReportedModalities(JsonElement entry, IReadOnlyList<string>? observed)
+    {
+        // Older model/list contracts may not report this field. Absence is not a text-only observation.
+        if (observed is null) return true;
+        if (entry.TryGetProperty("input_modalities", out var expected))
+            return expected.ValueKind == JsonValueKind.Array &&
+                expected.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String) &&
+                observed.ToHashSet(StringComparer.Ordinal).SetEquals(expected.EnumerateArray().Select(item => item.GetString()!));
+        if (entry.TryGetProperty("supports_images", out var legacy))
+            return legacy.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                observed.Contains("image", StringComparer.Ordinal) == legacy.GetBoolean();
         return true;
     }
 

@@ -14,7 +14,7 @@ public sealed record CodexNativeModel(
     bool IsDefault,
     string? MultiAgentVersion)
 {
-    internal IReadOnlyList<string> InputModalities { get; init; } = [];
+    internal IReadOnlyList<string>? InputModalities { get; init; }
 }
 
 /// <summary>Reads the model view under the supplied worker's authorization.</summary>
@@ -78,9 +78,13 @@ public static class CodexNativeModelView
             }
         }
 
-        var modalities = value.TryGetProperty("inputModalities", out var input) && input.ValueKind == JsonValueKind.Array &&
-            input.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String)
-            ? input.EnumerateArray().Select(item => item.GetString()!).ToArray() : [];
+        IReadOnlyList<string>? modalities = null;
+        if (value.TryGetProperty("inputModalities", out var input))
+        {
+            if (input.ValueKind != JsonValueKind.Array || input.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String))
+                throw new InvalidDataException("The Codex worker returned invalid model input modalities.");
+            modalities = input.EnumerateArray().Select(item => item.GetString()!).ToArray();
+        }
         return new(id, model, ReadString(value, "displayName") ?? model, ReadString(value, "defaultReasoningEffort"),
             options.AsReadOnly(), ReadBoolean(value, "hidden"), ReadBoolean(value, "isDefault"), ReadString(value, "multiAgentVersion"))
         {

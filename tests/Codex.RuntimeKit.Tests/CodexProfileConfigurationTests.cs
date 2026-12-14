@@ -222,6 +222,24 @@ public sealed class CodexProfileConfigurationTests
         Assert.Equal(matches, CodexNativeProfileRefresh.MatchesApiRoute(snapshot, config, "fixture"));
     }
 
+    [Theory]
+    [InlineData("""{"input_modalities":["text","image"]}""", "image,text", true)]
+    [InlineData("""{"input_modalities":["text","image"]}""", "text", false)]
+    [InlineData("""{"input_modalities":["text"]}""", "text,image", false)]
+    [InlineData("""{"input_modalities":["text"]}""", "", false)]
+    [InlineData("""{"input_modalities":["text"]}""", null, true)]
+    [InlineData("""{"input_modalities":"image"}""", "text,image", false)]
+    [InlineData("""{"supports_images":true}""", "text", false)]
+    [InlineData("""{"supports_images":false}""", "text,image", false)]
+    [InlineData("""{"supports_images":false}""", "text", true)]
+    [InlineData("{}", "text,image", true)]
+    public void NativeCatalogChecksReportedModalitiesWithoutInventingLegacyFacts(string catalog, string? observed, bool matches)
+    {
+        using var entry = JsonDocument.Parse(catalog);
+        Assert.Equal(matches, CodexNativeProfileRefresh.MatchesReportedModalities(entry.RootElement,
+            observed?.Split(',', StringSplitOptions.RemoveEmptyEntries)));
+    }
+
     [Fact]
     public async Task DesktopSessionRequirementDefersExecutionAndAllowsRevertingToTheVerifiedRevision()
     {
