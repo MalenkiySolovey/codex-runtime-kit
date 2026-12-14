@@ -179,6 +179,7 @@ public sealed class CodexDesktopLifecycleTests
     [InlineData("26.1123.12889.0")]
     [InlineData("26.1123.13983.0")]
     [InlineData("26.1201.5006.0")]
+    [InlineData("26.1209.5187.0")]
     public void ParentLifetime_ReplacesOnlyTheOwnedSupervisorOnTheVerifiedBuild(string build)
     {
         var version = Version.Parse(build);
@@ -205,6 +206,16 @@ public sealed class CodexDesktopLifecycleTests
         };
         Assert.False(CodexDesktopParentLifetime.ConfigureLaunch(start, unverifiedBuild, 1234));
         Assert.False(start.Environment.ContainsKey("CODEX_ELECTRON_DEV_PARENT_PID"));
+    }
+
+    [Fact]
+    public void ParentLifetimeQualification_DoesNotQualifyManagedTransport()
+    {
+        var installation = new CodexDesktopInstallation(
+            "OpenAI.Codex", "OpenAI.Codex_2p2nqsd0c76g0", "synthetic", "synthetic", "ChatGPT.exe", new Version(26, 1209, 5187, 0));
+
+        Assert.Equal(OperatingSystem.IsWindows(), CodexDesktopParentLifetime.IsSupported(installation));
+        Assert.False(CodexManagedDesktopBackend.Supports(installation));
     }
 
     [Theory]
