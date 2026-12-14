@@ -8,11 +8,14 @@ public sealed partial class CodexAppServerMultiplexer
 {
     private const string SandboxSetupStart = "windowsSandbox/setupStart";
     private const string SandboxSetupCompleted = "windowsSandbox/setupCompleted";
+    private const string SandboxReadiness = "windowsSandbox/readiness";
     private SandboxSetup? _sandboxSetup;
     private CompletedSandboxSetup? _completedSandboxSetup;
+    private SandboxModeReload? _sandboxModeNeedsReload;
 
     private sealed record SandboxSetup(DesktopClient Desktop, Worker Worker, string Mode, long AccountRevision);
     private sealed record CompletedSandboxSetup(SandboxSetup Setup, long CompletedAt);
+    private sealed record SandboxModeReload(Guid DesktopConnection, Guid Profile, Guid Worker);
 
     private bool HasSandboxSetup(Worker? worker = null) => Volatile.Read(ref _sandboxSetup) is { } setup &&
         (worker is null || ReferenceEquals(worker, setup.Worker)) && !setup.Worker.Native.HasExited;
@@ -103,23 +106,51 @@ public sealed partial class CodexAppServerMultiplexer
         return true;
     }
 
-    private Task<JsonElement> WriteDesktopSandboxModeAsync(Guid connection, DesktopPreferenceEdit edit,
+    private async Task<JsonElement> WriteDesktopSandboxModeAsync(Guid connection, DesktopPreferenceEdit edit,
         CancellationToken cancellationToken)
     {
         var completion = Volatile.Read(ref _completedSandboxSetup);
         if (completion is null || completion.Setup.Desktop.Id != connection || !edit.Value.ValueEquals(completion.Setup.Mode))
             throw new CodexMultiplexerException("Run Windows setup successfully before saving its mode.");
 
-        return WriteDesktopPreferencesAsync(connection, [edit], cancellationToken, () =>
+        var setup = completion.Setup;
+        var profile = setup.Worker.Revision.ProfileId;
+        var entry = GetProfile(profile);
+        await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var setup = completion.Setup;
-            var profile = setup.Worker.Revision.ProfileId;
-            var view = GetDesktopView();
-            if (view.DefaultProfile != profile || view.AccountRevision != setup.AccountRevision || HasSandboxSetup() ||
-                TimeProvider.System.GetElapsedTime(completion.CompletedAt) > TimeSpan.FromMinutes(5) ||
-                !_profiles.TryGetValue(profile, out var entry) || !ReferenceEquals(Volatile.Read(ref entry.Worker), setup.Worker) ||
-                !setup.Worker.IsConnected || Interlocked.CompareExchange(ref _completedSandboxSetup, null, completion) != completion)
-                throw new CodexMultiplexerException("The Windows setup result is no longer current. Run setup before retrying.");
-        });
+            var saved = await WriteDesktopPreferencesAsync(connection, [edit], cancellationToken, () =>
+            {
+                var view = GetDesktopView();
+                if (view.DefaultProfile != profile || view.AccountRevision != setup.AccountRevision || HasSandboxSetup() ||
+                    TimeProvider.System.GetElapsedTime(completion.CompletedAt) > TimeSpan.FromMinutes(5) ||
+                    !ReferenceEquals(entry.Worker, setup.Worker) || !setup.Worker.IsConnected ||
+                    Interlocked.CompareExchange(ref _completedSandboxSetup, null, completion) != completion)
+                    throw new CodexMultiplexerException("The Windows setup result is no longer current. Run setup before retrying.");
+            }).ConfigureAwait(false);
+            Volatile.Write(ref _sandboxModeNeedsReload, new(connection, profile, setup.Worker.Id));
+            return saved;
+        }
+        finally { entry.Gate.Release(); }
+    }
+
+    // Called under the profile gate. A Desktop WS reconnect does not reload the worker's startup config.
+    private async Task RefreshSandboxReadinessWorkerAsync(ProfileEntry entry, Guid connection, CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _sandboxModeNeedsReload) is not { } saved || saved.DesktopConnection == connection ||
+            saved.Profile != entry.Id)
+            return;
+
+        if (entry.Worker is { } worker && worker.Id == saved.Worker)
+        {
+            if (!OwnsDesktopConnection(connection) || DefaultProfileId != entry.Id)
+                throw new CodexMultiplexerException("The Desktop startup connection changed before checking Windows setup.");
+            var result = await ApplyAsync(entry, worker.Revision, worker.Revision, cancellationToken).ConfigureAwait(false);
+            if (result == CodexProfileRevisionState.Pending)
+                throw new CodexMultiplexerException("Windows setup mode is saved, but the owning worker could not safely reload. Finish active work before retrying.");
+            if (result != CodexProfileRevisionState.Current)
+                throw new CodexMultiplexerException("Windows setup mode is saved, but the worker reload could not be verified.", true);
+        }
+        Interlocked.CompareExchange(ref _sandboxModeNeedsReload, null, saved);
     }
 }

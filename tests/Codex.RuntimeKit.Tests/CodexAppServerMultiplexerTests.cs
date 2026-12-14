@@ -1320,8 +1320,10 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.DoesNotContain("windowsSandbox/setupStart", right.Methods);
     }
 
-    [Fact]
-    public async Task WindowsSetupPersistsOnlyTheModeConfirmedByTheCurrentStartupWorker()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WindowsSetupPersistsOnlyTheModeConfirmedByTheCurrentStartupWorker(bool activeTurn)
     {
         var path = string.Empty;
         var version = 0;
@@ -1345,7 +1347,8 @@ public sealed class CodexAppServerMultiplexerTests
             return new { status = "ok", version = $"v{++version}", filePath = path };
         }
 
-        await using var fixture = new Fixture(protocolVersion: "0.177.1", workspaceConfigRpc: WorkspaceConfig);
+        await using var fixture = new Fixture(protocolVersion: "0.177.1", workspaceConfigRpc: WorkspaceConfig,
+            durableRollouts: true, savedSandboxMode: () => savedMode);
         path = fixture.WorkspaceConfigPath;
         await using var desktop = await fixture.OpenDesktopAsync();
         await fixture.Router.RequestAsync("model/list", profileId: fixture.A, cancellationToken: fixture.Token);
@@ -1373,6 +1376,41 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Null(await desktop.TryCallAsync(write, Batch("unelevated")));
         Assert.Equal(1, version);
         Assert.DoesNotContain(write, worker.Methods);
+
+        const string readiness = "windowsSandbox/readiness";
+        Assert.Equal("notConfigured", ReadString(await desktop.CallAsync(readiness, new { }), "status"));
+        Assert.Same(worker, fixture.Processes[fixture.A]);
+        Guid? thread = null;
+        if (activeTurn)
+        {
+            thread = await desktop.StartThreadAsync();
+            await desktop.CallAsync("turn/start", new { threadId = thread });
+        }
+        await fixture.Router.RequestAsync("model/list", profileId: fixture.B, cancellationToken: fixture.Token);
+        var neighbor = fixture.Processes[fixture.B];
+        await desktop.DisposeAsync();
+        await fixture.WaitForDesktopDisconnectAsync();
+        await using var restarted = await fixture.OpenDesktopAsync();
+        fixture.Router.SetDefaultProfile(fixture.B);
+        await restarted.CallAsync(readiness, new { });
+        Assert.Same(neighbor, fixture.Processes[fixture.B]);
+        Assert.Same(worker, fixture.Processes[fixture.A]);
+        fixture.Router.SetDefaultProfile(fixture.A);
+        if (activeTurn)
+        {
+            var refused = await restarted.CallFrameAsync(readiness, new { });
+            Assert.Contains("could not safely reload", ReadString(Property(refused, "error"), "message"));
+            Assert.Same(worker, fixture.Processes[fixture.A]);
+            await restarted.CallAsync("turn/interrupt", new { threadId = thread, turnId = "same-native-turn-id" });
+            await restarted.ReadAsync(frame => ReadString(frame, "method") == "turn/completed");
+        }
+        Assert.Equal("ready", ReadString(await restarted.CallAsync(readiness, new { }), "status"));
+        Assert.NotSame(worker, fixture.Processes[fixture.A]);
+        Assert.True(worker.HasExited);
+        if (thread is { } preserved)
+            Assert.Equal(preserved, ReadThreadId(await restarted.CallAsync("thread/read", new { threadId = preserved })));
+        Assert.Same(neighbor, fixture.Processes[fixture.B]);
+        Assert.Equal(1, version);
     }
 
     [Fact]
@@ -1514,7 +1552,8 @@ public sealed class CodexAppServerMultiplexerTests
 
         public Fixture(int extraProfiles = 0, bool allEnabled = true, bool withDefaults = false, bool officialProfiles = false,
             bool apiUsage = false, Func<string, JsonElement, object>? workspaceConfigRpc = null,
-            TimeProvider? draftTimeProvider = null, bool durableRollouts = false, string protocolVersion = NativeVersion)
+            TimeProvider? draftTimeProvider = null, bool durableRollouts = false, string protocolVersion = NativeVersion,
+            Func<string?>? savedSandboxMode = null)
         {
             var profileRoot = Path.Combine(_directory.Path, "profiles");
             var catalogRoot = Path.Combine(_directory.Path, "catalogs");
@@ -1579,6 +1618,7 @@ public sealed class CodexAppServerMultiplexerTests
                         LaunchSettings = CodexProfileConfiguration.ReadModelSettings(store.ReadEffectiveConfiguration(revision)),
                         RolloutDirectory = durableRollouts ? workspace.SessionsDirectory : null,
                         Goals = durableRollouts ? Goals : null,
+                        WindowsSandboxModeAtStart = savedSandboxMode?.Invoke(),
                     };
                     return Task.FromResult<ICodexMultiplexerProcess>(Processes.AddOrUpdate(profile.ProfileId, Start,
                         (id, current) => current.HasExited ? Start(id) : current));
@@ -1624,6 +1664,7 @@ public sealed class CodexAppServerMultiplexerTests
         public bool HasExited => Volatile.Read(ref _disposed) != 0;
         public CodexProfileModelSettings? LaunchSettings { get; init; }
         public string? RolloutDirectory { get; init; }
+        public string? WindowsSandboxModeAtStart { get; init; }
         public ConcurrentDictionary<Guid, string>? Goals { get; init; }
         public TaskCompletionSource ActiveGoalRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource GoalReadReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1711,6 +1752,7 @@ public sealed class CodexAppServerMultiplexerTests
                     {
                         "initialize" => new { userAgent = "fixture/" + protocolVersion },
                         "windowsSandbox/setupStart" => new { started = true },
+                        "windowsSandbox/readiness" => new { status = WindowsSandboxModeAtStart is null ? "notConfigured" : "ready" },
                         _ when workspaceConfigRpc is not null && (method.StartsWith("project/", StringComparison.Ordinal) ||
                             method == "thread/metadata/update") => workspaceConfigRpc(method, parameters),
                         "thread/start" or "thread/read" or "thread/resume" when RolloutDirectory is { } rollouts => new

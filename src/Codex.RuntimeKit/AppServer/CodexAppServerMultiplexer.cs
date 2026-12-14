@@ -493,6 +493,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
             else
             {
                 await entry.PrepareAsync(lifetime.Token).ConfigureAwait(false);
+                if (method == SandboxReadiness && desktopConnection is { } readinessConnection)
+                    await RefreshSandboxReadinessWorkerAsync(entry, readinessConnection, lifetime.Token).ConfigureAwait(false);
                 var preparation = enabled && ((CodexDesktopThreadScope.IsExecutionBoundary(method) &&
                     !(method == "thread/resume" && thread is { } open && entry.Worker?.IsSubscribed(open) == true)) ||
                     (scope == CodexRpcScope.ScheduledWork && thread is { } work && entry.Worker?.DescribeExecution(work) is null));
