@@ -965,11 +965,12 @@ public sealed class CodexAppServerMultiplexerTests
         fixture.Router.SetDefaultProfile(fixture.B);
         var profile = fixture.PreparedFiles[fixture.A].ConfigurationPath;
         var originalProfile = await File.ReadAllTextAsync(profile, fixture.Token);
-        static object Edit(string key, string? value) => new { keyPath = key, value, mergeStrategy = "replace" };
+        static object Edit(string key, object? value) => new { keyPath = key, value, mergeStrategy = "replace" };
         const string write = "config/batchWrite";
 
         var ru = Edit("desktop.localeOverride", "ru");
         var light = Edit("desktop.appearanceTheme", "light");
+        const string contextKey = "desktop.show-context-window-usage";
         await Assert.ThrowsAsync<CodexMultiplexerException>(() => fixture.Router.RequestAsync(write,
             JsonSerializer.SerializeToElement(new { edits = new[] { ru } }), cancellationToken: fixture.Token));
         Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru, Edit("approval_policy", "never") } }));
@@ -979,19 +980,24 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru }, filePath = profile }));
         Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { light }, reloadUserConfig = true }));
         Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru }, expectedVersion = "another-version" }));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { Edit(contextKey, "true") } }));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { Edit(contextKey, true), Edit("desktop.unreviewed", true) } }));
+        Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { Edit(contextKey, true), Edit("model_provider", "fixture") } }));
 
         layerPath = profile;
         Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru } }));
         Assert.Empty(writes);
         layerPath = path;
 
-        var saved = await desktop.CallAsync(write, new { edits = new[] { ru, light } });
+        var saved = await desktop.CallAsync(write, new { edits = new[] { ru, light, Edit(contextKey, true) } });
         Assert.Equal("v1", ReadString(saved, "version"));
         Assert.Equal("ru", preferences["localeOverride"].GetString());
         Assert.Equal("light", preferences["appearanceTheme"].GetString());
-        var reset = await desktop.CallAsync(write, new { edits = new[] { Edit("desktop.localeOverride", null) } });
+        Assert.True(preferences["show-context-window-usage"].GetBoolean());
+        var reset = await desktop.CallAsync(write, new { edits = new[] { Edit("desktop.localeOverride", null), Edit(contextKey, false) } });
         Assert.Equal("v2", ReadString(reset, "version"));
         Assert.False(preferences.ContainsKey("localeOverride"));
+        Assert.False(preferences["show-context-window-usage"].GetBoolean());
         Assert.Equal("keep", preferences["unrelated"].GetString());
         Assert.Equal(originalProfile, await File.ReadAllTextAsync(profile, fixture.Token));
         Assert.Equal(active, fixture.Router.GetExecution(thread));

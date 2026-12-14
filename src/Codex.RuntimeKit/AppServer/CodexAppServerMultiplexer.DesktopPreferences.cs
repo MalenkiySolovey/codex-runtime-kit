@@ -11,7 +11,7 @@ public sealed partial class CodexAppServerMultiplexer
         edits = [];
         if (parameters.ValueKind != JsonValueKind.Object || parameters.EnumerateObject().Count() != 1 ||
             Property(parameters, "edits") is not { ValueKind: JsonValueKind.Array } requested ||
-            requested.GetArrayLength() is < 1 or > 2)
+            requested.GetArrayLength() is < 1 or > 3)
             return false;
 
         var parsed = new List<DesktopPreferenceEdit>(requested.GetArrayLength());
@@ -28,6 +28,7 @@ public sealed partial class CodexAppServerMultiplexer
                     value.GetString() is "system" or "light" or "dark",
                 "desktop.localeOverride" => value.ValueKind == JsonValueKind.Null ||
                     value.ValueKind == JsonValueKind.String && IsDesktopLocale(value.GetString()),
+                "desktop.show-context-window-usage" => value.ValueKind is JsonValueKind.True or JsonValueKind.False,
                 _ => false,
             };
             if (!valid || parsed.Any(previous => previous.KeyPath == keyPath))
@@ -118,10 +119,13 @@ public sealed partial class CodexAppServerMultiplexer
         throw new CodexMultiplexerException("The Desktop user config and its version could not be verified.");
     }
 
-    private static bool MatchesDesktopPreference(JsonElement wanted, JsonElement actual) =>
-        wanted.ValueKind == JsonValueKind.Null
-            ? actual.ValueKind == JsonValueKind.Undefined
-            : actual.ValueKind == JsonValueKind.String && wanted.ValueEquals(actual.GetString());
+    private static bool MatchesDesktopPreference(JsonElement wanted, JsonElement actual) => wanted.ValueKind switch
+    {
+        JsonValueKind.Null => actual.ValueKind == JsonValueKind.Undefined,
+        JsonValueKind.String => actual.ValueKind == JsonValueKind.String && wanted.ValueEquals(actual.GetString()),
+        JsonValueKind.True or JsonValueKind.False => actual.ValueKind == wanted.ValueKind,
+        _ => false,
+    };
 
     private static bool IsDesktopConfigPath(string expected, string? reported)
     {
