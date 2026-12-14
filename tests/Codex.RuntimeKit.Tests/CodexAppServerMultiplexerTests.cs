@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.Tracing;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -1230,6 +1231,40 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Theory]
+    [InlineData("0.177.1", true, true)]
+    [InlineData("0.177.1", false, false)]
+    [InlineData("0.177.4", true, false)]
+    public async Task AccountDiagnosticContainsOnlyClassifiedStatesForTheResponseSentToDesktop(
+        string protocolVersion, bool verifiedInstalledDesktop, bool qualified)
+    {
+        using var diagnostics = new AccountEventListener();
+        await using var fixture = new Fixture(officialProfiles: true, protocolVersion: protocolVersion);
+        await using var desktop = await fixture.OpenDesktopAsync(verifiedInstalledDesktop: verifiedInstalledDesktop);
+        var id = $"desktop-auth:{Guid.NewGuid():D}";
+        await desktop.SendAsync(new { id, method = "getAuthStatus", @params = new { includeToken = true } });
+        var frame = await desktop.ReadAsync(reply => ReadString(reply, "id") == id);
+        Assert.Equal(qualified, Property(frame, "result").TryGetProperty("authToken", out _));
+
+        var observation = await diagnostics.NextAsync(fixture.Token);
+        Assert.Equal(12, observation.Count);
+        Assert.All(observation, value => Assert.True(value is int or long or bool));
+        Assert.Equal((int)CodexDesktopAccountDiagnostics.Operation.AuthTokenRead, observation[2]);
+        Assert.Equal(qualified, observation[3]);
+        Assert.True(Assert.IsType<long>(observation[5]) > 0);
+        Assert.Equal((int)CodexDesktopAccountDiagnostics.Response.Reply, observation[6]);
+        Assert.Equal((int)CodexDesktopAccountDiagnostics.Delivery.Sent, observation[7]);
+        Assert.Equal((int)CodexDesktopAccountDiagnostics.AuthMode.ChatGptExternalTokens, observation[8]);
+        Assert.Equal(qualified, observation[9]);
+
+        await desktop.CallAsync("account/read", new { });
+        observation = await diagnostics.NextAsync(fixture.Token);
+        Assert.Equal((int)CodexDesktopAccountDiagnostics.Operation.AccountRead, observation[2]);
+        Assert.Equal((int)CodexDesktopAccountDiagnostics.AuthMode.ChatGpt, observation[8]);
+        Assert.Equal(true, observation[10]);
+        Assert.Equal(false, observation[9]);
+    }
+
+    [Theory]
     [InlineData(true, "0.177.1", true)]
     [InlineData(false, "0.177.1", false)]
     [InlineData(true, NativeVersion, false)]
@@ -1385,6 +1420,7 @@ public sealed class CodexAppServerMultiplexerTests
     [Fact]
     public async Task OutboundAccountNotificationIsRecheckedAfterWaitingBehindThreadTraffic()
     {
+        using var diagnostics = new AccountEventListener();
         await using var fixture = new Fixture(officialProfiles: true);
         var stall = new SendBarrier();
         await using var desktop = await fixture.OpenDesktopAsync(stall);
@@ -1395,6 +1431,7 @@ public sealed class CodexAppServerMultiplexerTests
         {
             await left.EmitAsync("thread/name/updated", new { threadId = thread, threadName = "held" });
             await stall.Reached.Task.WaitAsync(fixture.Token);
+            await left.EmitAsync("account/updated", new { authMode = "chatgptAuthTokens", reason = "workspaceRoutingReady" });
             await left.EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 17 } } });
             // Same worker transport: completing this response proves that its earlier event was handled.
             _ = await fixture.Router.RequestAsync("account/read", profileId: fixture.A, cancellationToken: fixture.Token);
@@ -1404,9 +1441,27 @@ public sealed class CodexAppServerMultiplexerTests
 
         _ = await desktop.ReadAsync(frame => ReadString(frame, "method") == "thread/name/updated");
         _ = await desktop.CallAsync("account/read", new { });
+        var observation = await diagnostics.NextAsync(fixture.Token);
+        Assert.Equal((int)CodexDesktopAccountDiagnostics.Operation.AccountUpdated, observation[2]);
+        Assert.Equal((int)CodexDesktopAccountDiagnostics.Delivery.Superseded, observation[7]);
+        Assert.Equal(true, observation[11]);
         await fixture.Processes[fixture.B].EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 73 } } });
         Assert.Equal(73, LimitPercent(await desktop.ReadAsync(frame => ReadString(frame, "method") == "account/rateLimits/updated")));
         Assert.Empty(desktop.Buffered);
+    }
+
+    private sealed class AccountEventListener : EventListener
+    {
+        private readonly Channel<IReadOnlyList<object?>> _events = Channel.CreateUnbounded<IReadOnlyList<object?>>();
+
+        public AccountEventListener() => EnableEvents(CodexDesktopAccountDiagnostics.Log, EventLevel.Informational);
+
+        protected override void OnEventWritten(EventWrittenEventArgs eventData)
+        {
+            if (eventData.EventId == 1 && eventData.Payload is { } values) _events.Writer.TryWrite(values);
+        }
+
+        public ValueTask<IReadOnlyList<object?>> NextAsync(CancellationToken token) => _events.Reader.ReadAsync(token);
     }
 
     private static int LimitPercent(JsonElement notification) => notification.GetProperty("params").GetProperty("rateLimits")

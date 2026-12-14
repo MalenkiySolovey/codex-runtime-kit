@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Codex.RuntimeKit.Lifecycle;
 using static Codex.RuntimeKit.AppServer.CodexMultiplexerProtocol;
+using static Codex.RuntimeKit.AppServer.CodexDesktopAccountDiagnostics;
 
 namespace Codex.RuntimeKit.AppServer;
 
@@ -92,6 +93,7 @@ public sealed partial class CodexAppServerMultiplexer
         private readonly Guid _id = Guid.NewGuid();
         private JsonElement? _nativeInitialize;
         private long _nextOffer;
+        private long _nextAccountObservation;
         private int _queuedBytes;
         private bool _initialized;
 
@@ -222,24 +224,33 @@ public sealed partial class CodexAppServerMultiplexer
         private async Task DispatchAsync(JsonElement frame, string method, string key)
         {
             var id = Property(frame, "id");
+            var parameters = Property(frame, "params");
+            // Only the pinned, PID-verified Store App Server host owns the reserved internal request namespace.
+            // A normal RPC, renderer route or in-process consumer cannot opt into credential-bearing replies.
+            var qualifiedHost = IsQualifiedAccountHost;
+            var internalAuth = IsInternalDesktopAuthRead(method, id, parameters);
+            var internalRequirements = IsInternalDesktopRoutingRequirementsRead(method, id, parameters);
+            var operation = method switch
+            {
+                "account/read" => Operation.AccountRead,
+                "getAuthStatus" => internalAuth ? Operation.AuthTokenRead : Operation.AuthSummary,
+                "configRequirements/read" when internalRequirements => Operation.RoutingRequirements,
+                _ => Operation.None,
+            };
+            var sequence = operation != Operation.None && Log.IsEnabled() ? Interlocked.Increment(ref _nextAccountObservation) : 0;
+            DesktopAccountPublication? account = null;
             try
             {
                 CodexThreadBinding? routedOwner = null;
-                DesktopAccountPublication? account = null;
-                var parameters = Property(frame, "params");
-                // Only the pinned, PID-verified Store App Server host owns the reserved internal request namespace.
-                // A normal RPC, renderer route or in-process consumer cannot opt into credential-bearing replies.
-                var qualifiedHost = _verifiedInstalledDesktop && _host._protocolVersion == "0.177.1";
-                var desktopAccountToken = qualifiedHost && IsInternalDesktopAuthRead(method, id, parameters);
-                var desktopRoutingRequirements = qualifiedHost && IsInternalDesktopRoutingRequirementsRead(method, id, parameters);
                 var response = await _host.RouteAsync(method, parameters, null, null, _stop.Token,
-                    owner => routedOwner = owner, _id, publication => account = publication, desktopAccountToken,
-                    desktopRoutingRequirements).ConfigureAwait(false);
+                    owner => routedOwner = owner, _id, publication => account = publication, qualifiedHost && internalAuth,
+                    qualifiedHost && internalRequirements).ConfigureAwait(false);
                 lock (_state)
                 {
                     // Serialize the last owner check with the replacement notification, not just with the native RPC.
-                    Offer(StillOwns(routedOwner) ? WithId(response, id) :
-                        Error(id, "The chat's connection changed. Read its current owner before retrying."), account, id);
+                    var owns = StillOwns(routedOwner);
+                    var reply = owns ? WithId(response, id) : Error(id, "The chat's connection changed. Read its current owner before retrying.");
+                    Offer(reply, account, id, Observe(reply, rejected: !owns));
                 }
             }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
@@ -247,7 +258,8 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 var message = exception is CodexMultiplexerException managed ? managed.Message
                     : "The managed App Server could not verify the request for its owning profile.";
-                Offer(Error(id, message));
+                var reply = Error(id, message);
+                Offer(reply, observation: Observe(reply, rejected: true));
             }
             finally
             {
@@ -256,7 +268,12 @@ public sealed partial class CodexAppServerMultiplexer
                     if (_requests.Remove(key, out var finished)) finished.TrySetResult();
                 }
             }
+
+            Observation? Observe(JsonElement reply, bool rejected) => sequence == 0 ? null :
+                Observation.Capture(sequence, operation, qualifiedHost, reply, rejected);
         }
+
+        private bool IsQualifiedAccountHost => _verifiedInstalledDesktop && _host._protocolVersion == "0.177.1";
 
         private bool StillOwns(CodexThreadBinding? owner) => owner is null || _host.FindThreadOwner(owner.ThreadId) == owner;
 
@@ -273,7 +290,13 @@ public sealed partial class CodexAppServerMultiplexer
         {
             lock (_state)
             {
-                if (_initialized && !_optOut.Contains(method)) Offer(frame, scope);
+                if (_initialized && !_optOut.Contains(method))
+                {
+                    var observation = method == "account/updated" && Log.IsEnabled() ?
+                        Observation.Capture(Interlocked.Increment(ref _nextAccountObservation), Operation.AccountUpdated,
+                            IsQualifiedAccountHost, frame) : (Observation?)null;
+                    Offer(frame, scope, observation: observation);
+                }
             }
         }
 
@@ -322,14 +345,20 @@ public sealed partial class CodexAppServerMultiplexer
             }
         }
 
-        private bool Offer(JsonElement frame, DesktopAccountPublication? account = null, JsonElement replyId = default)
+        private bool Offer(JsonElement frame, DesktopAccountPublication? account = null, JsonElement replyId = default,
+            Observation? observation = null)
         {
-            if (_stop.IsCancellationRequested) return false;
+            if (_stop.IsCancellationRequested)
+            {
+                ObservePublication(observation, account, Delivery.RejectedBeforeQueue);
+                return false;
+            }
             var bytes = JsonSerializer.SerializeToUtf8Bytes(frame);
             if (Interlocked.Add(ref _queuedBytes, bytes.Length) <= 32 * 1024 * 1024 &&
-                _outbound.Writer.TryWrite(new(bytes, account, replyId)))
+                _outbound.Writer.TryWrite(new(bytes, account, replyId, observation)))
                 return true;
             Interlocked.Add(ref _queuedBytes, -bytes.Length);
+            ObservePublication(observation, account, Delivery.RejectedBeforeQueue);
             _stop.Cancel();
             return false;
         }
@@ -342,18 +371,29 @@ public sealed partial class CodexAppServerMultiplexer
                 {
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
                     deadline.CancelAfter(TimeSpan.FromSeconds(10));
+                    var delivery = Delivery.Sent;
                     try
                     {
                         // A frame may wait behind pending thread traffic while the visible default changes.
                         var bytes = frame.Bytes;
                         if (frame.Account is { } scope && !_host.IsCurrentAccountPublication(scope))
                         {
+                            delivery = Delivery.Superseded;
                             if (frame.ReplyId.ValueKind == JsonValueKind.Undefined) continue;
                             bytes = JsonSerializer.SerializeToUtf8Bytes(Error(frame.ReplyId, StaleAccountView));
                         }
                         await _socket.SendAsync(bytes, WebSocketMessageType.Text, true, deadline.Token).ConfigureAwait(false);
                     }
-                    finally { Interlocked.Add(ref _queuedBytes, -frame.Bytes.Length); }
+                    catch
+                    {
+                        delivery = Delivery.SendFailed;
+                        throw;
+                    }
+                    finally
+                    {
+                        Interlocked.Add(ref _queuedBytes, -frame.Bytes.Length);
+                        ObservePublication(frame.Observation, frame.Account, delivery);
+                    }
                 }
             }
             catch (Exception exception) when (IsManagedFailure(exception) || exception is OperationCanceledException)
@@ -362,7 +402,16 @@ public sealed partial class CodexAppServerMultiplexer
             }
         }
 
-        private sealed record OutboundFrame(byte[] Bytes, DesktopAccountPublication? Account, JsonElement ReplyId);
+        private void ObservePublication(Observation? observation, DesktopAccountPublication? account, Delivery delivery)
+        {
+            if (observation is { } value)
+                Log.Publication(Volatile.Read(ref _host._desktopConnections), value.Sequence, (int)value.Operation,
+                    value.QualifiedHost, account?.Revision ?? 0, account?.Worker?.Generation ?? 0,
+                    (int)value.Response, (int)delivery, (int)value.Mode, value.TokenPresent, value.AccountPresent, value.RoutingReady);
+        }
+
+        private sealed record OutboundFrame(byte[] Bytes, DesktopAccountPublication? Account, JsonElement ReplyId,
+            Observation? Observation);
 
         public async ValueTask DisposeAsync()
         {
