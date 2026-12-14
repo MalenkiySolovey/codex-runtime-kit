@@ -416,6 +416,7 @@
   function showConsent(profile, label, opener) {
     if (!currentView?.threadId) return;
     const view = currentView;
+    const scope = { nonce: state.nonce, revision: state.revision, chatId: state.chatId };
     closeDialog();
     const node = document.createElement('dialog');
     node.setAttribute(dialogMarker, 'consent');
@@ -433,6 +434,7 @@
     status.setAttribute('role', 'status');
     const confirm = makeButton(unbound ? text('Attach chat', 'Подключить чат')
       : text('Change connection', 'Сменить подключение'), () => {
+      mount();
       if (dialog?.node !== node || dialog.requestId) return;
       const requestId = crypto.randomUUID();
       if (!submit('replace', { profile, viewKey: view.key, threadId: view.threadId, requestId })) return;
@@ -447,7 +449,7 @@
     node.addEventListener('close', () => { if (dialog?.node === node) closeDialog(); }, { once: true });
     node.append(notice, name, status, cancel, confirm);
     document.body.appendChild(node);
-    dialog = { node, opener, scope: 'consent', status, confirm, cancel };
+    dialog = { node, opener, scope: 'consent', consent: scope, status, confirm, cancel };
     node.showModal();
     cancel.focus();
   }
@@ -456,6 +458,12 @@
     if (!dialog || !state) return;
     if (dialog.scope === 'defaults') return;
     if (dialog.scope === 'consent') {
+      const consent = dialog.consent;
+      if (!dialog.requestId && (state.nonce !== consent.nonce || state.revision !== consent.revision ||
+          state.chatId !== consent.chatId || state.viewKey !== currentView?.key || state.threadId !== currentView?.threadId || state.busy)) {
+        closeDialog();
+        return;
+      }
       const reply = state.replacement;
       if (!dialog.requestId || reply?.requestId !== dialog.requestId) return;
       if (reply.succeeded) {
@@ -531,6 +539,7 @@
     const profile = readFooter();
     const view = readComposer();
     if (currentView?.key !== view?.key || currentView?.threadId !== view?.threadId) {
+      if (action?.kind === 'replace') action = null;
       currentView = view;
       if (draftPin?.key !== view?.key || view?.threadId) draftPin = null;
       if (dialog?.scope === 'chat' || dialog?.scope === 'consent') closeDialog();

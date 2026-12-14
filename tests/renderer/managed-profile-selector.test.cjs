@@ -26,8 +26,8 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
     const children = [];
     return {
       tag, children, style: {}, textContent: '', disabled: false, open: false, isConnected: false,
-      value: '', get options() { return children; },
-      get selectedOptions() { return children.filter(child => child.value === this.value); },
+      value: '', get options() { return children.flatMap(child => child.tag === 'optgroup' ? child.children : [child]); },
+      get selectedOptions() { return this.options.filter(child => child.tag === 'option' && child.value === this.value); },
       get nextElementSibling() {
         const siblings = this.parentElement?.children;
         return siblings?.[siblings.indexOf(this) + 1] ?? null;
@@ -37,6 +37,7 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
       getAttribute: name => attributes.get(name),
       removeAttribute: name => attributes.delete(name),
       addEventListener: (name, fn) => listeners.set(name, fn),
+      choose(value) { this.value = value; listeners.get('change')?.(); },
       append(...nodes) { nodes.forEach(node => this.appendChild(node)); },
       appendChild(node) { node.parentElement = this; node.isConnected = true; children.push(node); },
       add(option) { this.appendChild(option); if (!this.value) this.value = option.value; },
@@ -79,6 +80,7 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
   nativeProfile.closest = () => null;
   footerRow.append(nativeProfile);
   const editor = element('div');
+  editor.setAttribute('contenteditable', 'true');
   editor.closest = selector => selector === '[data-composer-footer-responsive]' ? bar : null;
   const reactContext = () => ({ $$typeof: Symbol.for('react.context') });
   const appScope = { id: Symbol('AppScope') };
@@ -107,7 +109,8 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
   const usageScope = () => documentElement.getAttribute('data-ccc-managed-api-usage-scope');
   function Option(text, value) { return Object.assign(element('option'), { textContent: text, value }); }
   const document = { documentElement, body, head, createElement: element,
-    querySelectorAll: selector => selector === 'main [data-codex-composer][contenteditable=true]' ? [editor]
+    querySelectorAll: selector => ['main [data-codex-composer][contenteditable=true]',
+      'main [data-codex-composer][contenteditable]'].includes(selector) ? [editor]
       : selector === 'button[aria-label][data-state]' ? [nativeProfile] : [] };
   const entrySlot = '/* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null';
   assert.ok(script.includes(entrySlot) && script.includes('import(runtimeEntry)'), 'the verified native module loader must be exercised');
@@ -140,8 +143,8 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
     MutationObserver: class { observe() {} disconnect() {} }, setTimeout() {}, clearTimeout() {} });
   const state = { viewKey: initialDraft ? 'draft-' + initialDraft.toLowerCase() : thread,
     threadId: initialDraft ? null : thread, nonce: randomUUID(), revision: 7, page: 0, total: 2,
-    chatId: first, chatLabel: 'A', profiles: [{ id: first, label: 'A', available: true },
-      { id: second, label: 'B', available: true }] };
+    chatId: first, chatLabel: 'A', profiles: [{ id: first, label: 'A', available: true, api: false },
+      { id: second, label: 'B', available: true, api: true }] };
   const update = changes => extension.update({ ...state, ...(showGlobalConnectionPicker ? { showGlobalConnectionPicker } : {}), ...changes });
   const dialog = () => body.children.find(e => e.open);
   const action = () => extension.consume().request;
@@ -152,8 +155,8 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
   const composer = bar.children[0];
   function consent() {
     composer.click();
-    dialog().children.find(e => e.tag === 'select').value = second;
-    button(dialog(), 'Select').click();
+    dialog().children.find(e => e.tag === 'select').choose(second);
+    button(dialog(), 'Continue').click();
     return dialog();
   }
   return { action, button, composer, consent, dialog, editor, setScope, state, status, update, focused: () => focused,
@@ -186,7 +189,7 @@ test('profile picker consumes the whole Escape press and returns focus without i
     const picker = view.dialog();
     const unhandled = { prevented: false, stopped: false };
     const handled = { prevented: true, stopped: true };
-    assert.equal(view.focused().tag, 'select');
+    assert.equal(view.focused().tag, 'input');
     assert.deepEqual(picker.key('keydown', 'ArrowDown'), unhandled);
     assert.deepEqual(picker.key('keydown', 'Escape', true), unhandled);
     assert.deepEqual(picker.key('keyup', 'Escape'), unhandled);
@@ -329,7 +332,7 @@ test('hides API usage at default selection, before the host applies the switch',
   view.update({ defaultId: first, defaultLabel: 'A', usageScope: scopeA });
   assert.equal(view.usageScope(), scopeA);
   view.button(view.footerRow, 'Default: A').click();
-  view.dialog().children.find(e => e.tag === 'select').value = second;
+  view.dialog().children.find(e => e.tag === 'select').choose(second);
   view.button(view.dialog(), 'Select').click();
   assert.equal(view.usageScope(), undefined);
   view.update({ defaultId: first, defaultLabel: 'A', usageScope: scopeA });
@@ -405,6 +408,44 @@ test('a new renderer session discards an unconsumed confirmation', () => {
   assert.equal(view.dialog(), undefined);
   assert.equal(view.action(), null);
   assert.equal(view.composer.textContent, 'Chat: A');
+});
+
+test('confirmation cannot reuse consent after the displayed connection state changes', () => {
+  for (const change of [{ revision: 8 }, { chatId: second }, { busy: true }]) {
+    const view = setup();
+    const confirm = view.button(view.consent(), 'Change connection');
+    view.update(change);
+    assert.equal(view.dialog(), undefined);
+    confirm.click();
+    assert.ok(!view.action());
+  }
+});
+
+test('confirmation reads the live view and only delivers an action while it remains current', () => {
+  for (const confirmBeforeNavigation of [false, true]) {
+    const view = setup();
+    const confirm = view.button(view.consent(), 'Change connection');
+    if (confirmBeforeNavigation) confirm.click();
+    view.setScope(randomUUID());
+    if (!confirmBeforeNavigation) confirm.click();
+    assert.ok(!view.action());
+    assert.equal(view.dialog(), undefined);
+  }
+});
+
+test('an unbound existing chat needs explicit consent and cannot request a draft start', () => {
+  const view = setup();
+  view.update({ chatId: null, chatLabel: null });
+  view.composer.click();
+  view.dialog().children.find(e => e.tag === 'select').choose(second);
+  view.button(view.dialog(), 'Attach chat…').click();
+  assert.ok(!view.action());
+  view.button(view.dialog(), 'Attach chat').click();
+  const { context, request } = view.read();
+  assert.equal(context.draftId, undefined);
+  assert.equal(request.kind, 'replace');
+  assert.equal(request.threadId, thread);
+  assert.equal(request.profile, second);
 });
 
 test('the default control keeps the native footer button intact and cleans up its own layout', () => {
@@ -487,7 +528,7 @@ test('a pending pin cannot use the previous grant and starts only after acknowle
   view.update(draftState(firstDraft, firstTicket));
   await flush();
   view.composer.click();
-  view.dialog().children.find(node => node.tag === 'select').value = second;
+  view.dialog().children.find(node => node.tag === 'select').choose(second);
   view.button(view.dialog(), 'Select').click();
   assert.equal(view.action().profile, second);
 
@@ -514,7 +555,7 @@ test('a draft following the default cannot use its old grant while a global chan
   view.update(old);
   await flush();
   view.button(view.footerRow, 'Default: A').click();
-  view.dialog().children.find(node => node.tag === 'select').value = second;
+  view.dialog().children.find(node => node.tag === 'select').choose(second);
   view.button(view.dialog(), 'Select').click();
   const client = manager.forHost('local');
   const options = { clientThreadId: draftPrefix + firstDraft };
@@ -539,7 +580,7 @@ test('a draft pinned to its own connection is not treated as following a pending
   view.update({ ...draftState(firstDraft, firstTicket), defaultId: first, defaultLabel: 'A', draftProfile: first });
   await flush();
   view.button(view.footerRow, 'Default: A').click();
-  view.dialog().children.find(node => node.tag === 'select').value = second;
+  view.dialog().children.find(node => node.tag === 'select').choose(second);
   view.button(view.dialog(), 'Select').click();
   manager.forHost('local').startConversation({}, { clientThreadId: draftPrefix + firstDraft });
   assert.equal(requests[0].params.config[startField].ticket, firstTicket);
