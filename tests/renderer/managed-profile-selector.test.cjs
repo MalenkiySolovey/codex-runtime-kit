@@ -175,6 +175,35 @@ function draftState(draftId, ticket) {
   return { viewKey: 'draft-' + draftId, threadId: null, draftStart: { draftId, ticket } };
 }
 
+test('the draft adapter preserves the native receiver for ordinary client methods', async () => {
+  const requests = [];
+  class NativeClient {
+    #transport = { send: async (...args) => { requests.push(args); return { config: { fixture: true } }; } };
+    async readConfigValues(params) { return (await this.#transport.send('config/read', params)).config; }
+    get sendRequest() { return (...args) => this.#transport.send(...args); }
+    startConversation() { throw new Error('An ordinary settings read must not start a conversation'); }
+  }
+  const local = new NativeClient();
+  const remote = new NativeClient();
+  const own = () => 'unchanged';
+  Object.defineProperty(local, 'fixed', { value: own });
+  const manager = { forHost: host => host === 'local' ? local : remote };
+  const ui = setup('en', { manager, useScopeRegistry: true });
+  await flush();
+  const client = manager.forHost('local');
+  assert.notEqual(client, local);
+  assert.equal(manager.forHost('remote'), remote);
+  const params = { includeLayers: false, cwd: null };
+  assert.deepEqual(await client.readConfigValues(params), { fixture: true });
+  assert.deepEqual(await client.sendRequest('model/list', {}), { config: { fixture: true } });
+  assert.deepEqual(requests, [['config/read', params], ['model/list', {}]]);
+  assert.equal(client.readConfigValues, manager.forHost('local').readConfigValues);
+  assert.equal(client.fixed, own);
+  assert.equal(client.constructor, NativeClient);
+  ui.cleanup();
+  assert.equal(manager.forHost('local'), local);
+});
+
 test('does not require an already loaded native reasoning picker to scope the chat', () => {
   const view = setup();
   assert.equal(view.composer.disabled, false);

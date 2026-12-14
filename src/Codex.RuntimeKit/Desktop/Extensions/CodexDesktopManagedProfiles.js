@@ -105,23 +105,40 @@
       const wrap = function (host) {
         const client = Reflect.apply(original, this, arguments);
         if (host !== 'local' || !client || typeof client.startConversation !== 'function') return client;
-        if (!proxies.has(client)) proxies.set(client, new Proxy(client, {
-          get(target, method) {
-            const value = Reflect.get(target, method, target);
-            if (method !== 'startConversation') return value;
-            return function (params, options) {
-              const draftId = nativeDraftId(options?.clientThreadId);
-              const grant = draftStarts.get(draftId);
-              if (!state || manager.forHost !== wrap || blockedDraft === draftId || !grant || grant.used ||
-                  awaitingDefault && grant.followsDefault ||
-                  !params || params.config != null && (typeof params.config !== 'object' || Array.isArray(params.config)))
-                return Reflect.apply(value, target, arguments);
-              grant.used = true;
-              return Reflect.apply(value, target, [{ ...params, config: { ...params.config,
-                [draftStartField]: { draftId, ticket: grant.ticket } } }, options]);
-            };
-          },
-        }));
+        if (!proxies.has(client)) {
+          const methods = new Map();
+          const proxy = new Proxy(client, {
+            get(target, method) {
+              const value = Reflect.get(target, method, target);
+              if (typeof value !== 'function' || method === 'constructor') return value;
+              const own = Reflect.getOwnPropertyDescriptor(target, method);
+              if (own?.configurable === false && own.writable === false) return value;
+              if (method !== 'startConversation') {
+                // Native methods (e.g. readConfigValues) can access private fields on the real client.
+                const cached = methods.get(method);
+                if (cached?.value === value) return cached.forward;
+                const forward = function () {
+                  'use strict';
+                  return Reflect.apply(value, this === proxy ? target : this, arguments);
+                };
+                methods.set(method, { value, forward });
+                return forward;
+              }
+              return function (params, options) {
+                const draftId = nativeDraftId(options?.clientThreadId);
+                const grant = draftStarts.get(draftId);
+                if (!state || manager.forHost !== wrap || blockedDraft === draftId || !grant || grant.used ||
+                    awaitingDefault && grant.followsDefault ||
+                    !params || params.config != null && (typeof params.config !== 'object' || Array.isArray(params.config)))
+                  return Reflect.apply(value, target, arguments);
+                grant.used = true;
+                return Reflect.apply(value, target, [{ ...params, config: { ...params.config,
+                  [draftStartField]: { draftId, ticket: grant.ticket } } }, options]);
+              };
+            },
+          });
+          proxies.set(client, proxy);
+        }
         return proxies.get(client);
       };
       manager.forHost = wrap;
