@@ -1486,6 +1486,39 @@ public sealed class CodexAppServerMultiplexerTests
         ] : official ? [rate => Assert.Equal(19, LimitPercent(rate))] : []);
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task ReconnectingDesktopReceivesNativeRoutingReadinessFromTheRetainedWorker(bool optOut, bool authorized)
+    {
+        await using var fixture = new Fixture(officialProfiles: true, startupAccountUpdate: true);
+        await using (var first = await fixture.OpenDesktopAsync())
+        {
+            _ = await first.CallAsync("account/read", new { });
+            Assert.Single(first.Buffered, IsWorkspaceRoutingReady);
+        }
+        await fixture.WaitForDesktopDisconnectAsync();
+        var worker = fixture.Processes[fixture.A];
+        if (!authorized) worker.AuthMethod = null;
+
+        await using var reconnect = await fixture.OpenDesktopAsync(optOut: optOut ? ["account/updated"] : []);
+        Assert.Empty(reconnect.Buffered);
+        _ = await reconnect.CallAsync("account/read", new { });
+        if (optOut || !authorized) Assert.Empty(reconnect.Buffered);
+        else Assert.Single(reconnect.Buffered, IsWorkspaceRoutingReady);
+        Assert.Same(worker, fixture.Processes[fixture.A]);
+        Assert.Equal(optOut ? 0 : 1, worker.AuthParameters.Count);
+        Assert.All(worker.AuthParameters, state =>
+        {
+            Assert.False(Property(state, "includeToken").GetBoolean());
+            Assert.False(Property(state, "refreshToken").GetBoolean());
+        });
+
+        static bool IsWorkspaceRoutingReady(JsonElement frame) => ReadString(frame, "method") == "account/updated" &&
+            ReadString(Property(frame, "params"), "reason") == "workspaceRoutingReady";
+    }
+
     [Fact]
     public async Task OutboundAccountNotificationIsRecheckedAfterWaitingBehindThreadTraffic()
     {
@@ -1716,6 +1749,7 @@ public sealed class CodexAppServerMultiplexerTests
         public TaskCompletionSource CatalogReceived { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource? BlockCatalog { get; set; }
         public ConcurrentQueue<JsonElement> AuthParameters { get; } = new();
+        public string? AuthMethod { get; set; } = "chatgptAuthTokens";
         public TaskCompletionSource RateReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource? BlockRate { get; set; }
 
@@ -1817,7 +1851,7 @@ public sealed class CodexAppServerMultiplexerTests
                         "account/gatewayOAuth/read" => new { providerId = "openai", providerName = profile.ToString("D"), required = GatewayRequired },
                         "account/read" => new { account = new { type = "chatgpt", email = profile.ToString("D"), planType = "plus" }, requiresOpenaiAuth = true },
                         "account/rateLimits/read" => new { rateLimits = new { primary = new { usedPercent = 17 } } },
-                        "getAuthStatus" => new { authMethod = "chatgptAuthTokens", authToken = "do-not-return-fixture", requiresOpenaiAuth = true },
+                        "getAuthStatus" => new { authMethod = AuthMethod, authToken = "do-not-return-fixture", requiresOpenaiAuth = true },
                         "config/read" or "config/batchWrite" when workspaceConfigRpc is not null => workspaceConfigRpc(method, parameters),
                         "config/read" => new
                         {

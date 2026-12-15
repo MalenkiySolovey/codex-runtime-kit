@@ -222,6 +222,7 @@ internal sealed class CodexNativeWebSocketRequests(WebSocket socket, bool leaveO
     private int _requestId;
     internal JsonElement Handshake { get; private set; }
     internal Action<JsonElement>? ProjectNotification { get; set; }
+    internal Action<JsonElement>? WorkspaceRoutingReadyNotification { get; set; }
 
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
@@ -265,9 +266,14 @@ internal sealed class CodexNativeWebSocketRequests(WebSocket socket, bool leaveO
 
             if (data.TryGetProperty("method", out var notification))
             {
-                if (!data.TryGetProperty("id", out _) && notification.ValueKind == JsonValueKind.String &&
-                    notification.GetString() is "project/changed" or "thread/project/updated")
-                    ProjectNotification?.Invoke(data);
+                if (!data.TryGetProperty("id", out _) && notification.ValueKind == JsonValueKind.String)
+                {
+                    if (notification.GetString() is "project/changed" or "thread/project/updated")
+                        ProjectNotification?.Invoke(data);
+                    else if (notification.ValueEquals("account/updated") && WorkspaceRoutingReadyNotification is { } observe &&
+                        CodexMultiplexerProtocol.ReadString(CodexMultiplexerProtocol.Property(data, "params"), "reason") == "workspaceRoutingReady")
+                        observe(data);
+                }
                 continue;
             }
             if (!data.TryGetProperty("id", out var responseId) || responseId.ValueKind != JsonValueKind.Number ||

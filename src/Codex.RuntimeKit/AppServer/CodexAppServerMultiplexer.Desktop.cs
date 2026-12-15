@@ -39,10 +39,12 @@ public sealed partial class CodexAppServerMultiplexer
         }
     }
 
-    private async Task<JsonElement> InitializeDesktopAsync(JsonElement parameters, CancellationToken cancellationToken)
+    private async Task<JsonElement> InitializeDesktopAsync(JsonElement parameters, bool observeAccountReadiness,
+        CancellationToken cancellationToken)
     {
         using var admission = EnterShutdownAdmission();
-        var profile = DefaultProfileId;
+        var view = GetDesktopView();
+        var profile = view.DefaultProfile;
         if (profile == Guid.Empty)
             return await InitializeWorkspaceReaderAsync(parameters, cancellationToken).ConfigureAwait(false);
         var entry = GetProfile(profile);
@@ -58,9 +60,41 @@ public sealed partial class CodexAppServerMultiplexer
             using var handshake = new CodexNativeWebSocketRequests(await worker.Native.ConnectAsync(cancellationToken).ConfigureAwait(false));
             var response = await handshake.InitializeAsync(parameters, cancellationToken).ConfigureAwait(false);
             VerifyVersion(response);
+            if (observeAccountReadiness && entry.Profile.BindAuthorizationAsync is not null && worker.ProviderId == "openai")
+            {
+                var publication = new DesktopAccountPublication(view.AccountRevision, entry, worker);
+                if (IsCurrentAccountPublication(publication))
+                    await ObserveReconnectedWorkspaceRoutingAsync(handshake, publication, cancellationToken).ConfigureAwait(false);
+            }
             return response;
         }
         finally { entry.Gate.Release(); }
+    }
+
+    private async Task ObserveReconnectedWorkspaceRoutingAsync(CodexNativeWebSocketRequests handshake,
+        DesktopAccountPublication publication, CancellationToken cancellationToken)
+    {
+        JsonElement? readiness = null;
+        const string Method = "account/updated";
+        handshake.WorkspaceRoutingReadyNotification = frame =>
+        {
+            if (IsVerifiedAccountNotification(Method, Property(frame, "params"))) readiness = frame.Clone();
+        };
+        try
+        {
+            // A retained worker sends readiness to each late native socket after initialized.
+            // Read up to a credential-free reply instead of closing the handshake socket unread.
+            var status = await handshake.RequestAsync("getAuthStatus", new { includeToken = false, refreshToken = false },
+                TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+            if (ReadString(status, "authMethod") is not ("chatgpt" or "chatgptAuthTokens")) return;
+        }
+        catch (Exception exception) when (exception is IOException or WebSocketException ||
+            (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            return; // Readiness is optional; a failed observation cannot publish it.
+        }
+        if (readiness is { } frame && IsCurrentAccountPublication(publication))
+            Volatile.Read(ref _desktop)?.PublishAccount(frame, Method, publication);
     }
 
     private void PublishThread(Worker worker, JsonElement frame, CodexThreadBinding? owner = null)
@@ -181,7 +215,8 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(75));
-                var result = await _host.InitializeDesktopAsync(NativeInitialize!.Value, deadline.Token).ConfigureAwait(false);
+                var result = await _host.InitializeDesktopAsync(NativeInitialize!.Value, !_optOut.Contains("account/updated"),
+                    deadline.Token).ConfigureAwait(false);
                 lock (_state)
                 {
                     _initialized = Offer(JsonSerializer.SerializeToElement(new { id, result }));
