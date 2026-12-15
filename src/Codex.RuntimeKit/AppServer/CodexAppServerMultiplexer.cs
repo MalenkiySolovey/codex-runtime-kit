@@ -788,6 +788,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                 var attached = await ConnectWorkerAsync(entry, warm, cancellationToken).ConfigureAwait(false);
                 entry.WarmProcess = null;
                 Volatile.Write(ref entry.Worker, attached);
+                attached.StartReceiving();
                 entry.StartWatcher(this);
                 return attached;
             }
@@ -798,6 +799,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         {
             var next = await StartWorkerAsync(entry, revision, cancellationToken).ConfigureAwait(false);
             Volatile.Write(ref entry.Worker, next);
+            next.StartReceiving();
             entry.StartWatcher(this);
             return next;
         }
@@ -976,6 +978,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         try
         {
             replacement = await StartWorkerAsync(entry, revision, cancellationToken).ConfigureAwait(false);
+            replacement.StartReceiving(); // Resume must be confirmed before publishing the replacement.
             foreach (var (thread, selection) in selections) replacement.Scope.RecordSelection(thread, selection);
             foreach (var thread in subscriptions) await EnsureSubscribedAsync(replacement, thread, cancellationToken).ConfigureAwait(false);
             Volatile.Write(ref entry.Worker, replacement);

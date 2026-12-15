@@ -1463,6 +1463,29 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Equal(fixture.A, fixture.Router.FindThreadOwner(source)!.ProfileId);
     }
 
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    public async Task NativeWorkspaceRoutingReadyFollowsDesktopInitialize(bool official, bool optOut, bool expected)
+    {
+        await using var fixture = new Fixture(officialProfiles: official, startupAccountUpdate: true);
+        await using var desktop = await fixture.OpenDesktopAsync(optOut: optOut ? ["account/updated"] : []);
+        var worker = fixture.Processes[fixture.A];
+        Assert.Empty(desktop.Buffered); // The handshake reply precedes the early notification.
+        await worker.EmitAsync("account/rateLimits/updated", new { rateLimits = new { primary = new { usedPercent = 19 } } });
+        _ = await desktop.CallAsync("account/read", new { }); // The native reply follows both notifications on the same socket.
+        Assert.Collection(desktop.Buffered, expected ?
+        [
+            update =>
+            {
+                Assert.Equal("account/updated", ReadString(update, "method"));
+                Assert.Equal("workspaceRoutingReady", ReadString(Property(update, "params"), "reason"));
+            },
+            rate => Assert.Equal(19, LimitPercent(rate)),
+        ] : official ? [rate => Assert.Equal(19, LimitPercent(rate))] : []);
+    }
+
     [Fact]
     public async Task OutboundAccountNotificationIsRecheckedAfterWaitingBehindThreadTraffic()
     {
@@ -1561,7 +1584,7 @@ public sealed class CodexAppServerMultiplexerTests
         public Fixture(int extraProfiles = 0, bool allEnabled = true, bool withDefaults = false, bool officialProfiles = false,
             bool apiUsage = false, Func<string, JsonElement, object>? workspaceConfigRpc = null,
             TimeProvider? draftTimeProvider = null, bool durableRollouts = false, string protocolVersion = NativeVersion,
-            Func<string?>? savedSandboxMode = null)
+            Func<string?>? savedSandboxMode = null, bool startupAccountUpdate = false)
         {
             var profileRoot = Path.Combine(_directory.Path, "profiles");
             var catalogRoot = Path.Combine(_directory.Path, "catalogs");
@@ -1627,6 +1650,7 @@ public sealed class CodexAppServerMultiplexerTests
                         RolloutDirectory = durableRollouts ? workspace.SessionsDirectory : null,
                         Goals = durableRollouts ? Goals : null,
                         WindowsSandboxModeAtStart = savedSandboxMode?.Invoke(),
+                        StartupAccountUpdate = startupAccountUpdate,
                     };
                     return Task.FromResult<ICodexMultiplexerProcess>(Processes.AddOrUpdate(profile.ProfileId, Start,
                         (id, current) => current.HasExited ? Start(id) : current));
@@ -1636,12 +1660,16 @@ public sealed class CodexAppServerMultiplexerTests
                 draftTimeProvider: draftTimeProvider, protocolVersion: protocolVersion);
         }
 
-        public async Task<DesktopFixture> OpenDesktopAsync(SendBarrier? barrier = null, bool verifiedInstalledDesktop = false)
+        public async Task<DesktopFixture> OpenDesktopAsync(SendBarrier? barrier = null, bool verifiedInstalledDesktop = false, string[]? optOut = null)
         {
             var pair = await SocketPairAsync(Token);
             _front = Router.RunDesktopAsync(barrier is null ? pair.Server : new PausedSendSocket(pair.Server, barrier), Token, verifiedInstalledDesktop);
             var desktop = new DesktopFixture(pair.Client, Token);
-            await desktop.CallAsync("initialize", new { clientInfo = new { name = "fixture", version = "1" } });
+            await desktop.CallAsync("initialize", new
+            {
+                clientInfo = new { name = "fixture", version = "1" },
+                capabilities = new { optOutNotificationMethods = optOut ?? [] },
+            });
             await desktop.SendAsync(new { method = "initialized" });
             return desktop;
         }
@@ -1673,6 +1701,7 @@ public sealed class CodexAppServerMultiplexerTests
         public CodexProfileModelSettings? LaunchSettings { get; init; }
         public string? RolloutDirectory { get; init; }
         public string? WindowsSandboxModeAtStart { get; init; }
+        public bool StartupAccountUpdate { get; init; }
         public ConcurrentDictionary<Guid, string>? Goals { get; init; }
         public TaskCompletionSource ActiveGoalRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource GoalReadReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1695,7 +1724,7 @@ public sealed class CodexAppServerMultiplexerTests
             var pair = await SocketPairAsync(cancellationToken);
             Interlocked.CompareExchange(ref _server, pair.Server, null);
             _servers.TryAdd(pair.Server, RunAsync(pair.Server));
-            return pair.Client;
+            return StartupAccountUpdate ? new StartupAccountSocket(pair.Client) : pair.Client;
         }
 
         public void Disconnect() => _server?.Abort();
@@ -1919,6 +1948,36 @@ public sealed class CodexAppServerMultiplexerTests
         public override async Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken token)
         {
             await barrier.WaitAsync(token);
+            await socket.SendAsync(buffer, type, end, token);
+        }
+    }
+
+    // Make the native notification readable synchronously at the socket handoff, before the worker
+    // could be installed by its caller. The actual CLI emits it after the initialized notification.
+    private sealed class StartupAccountSocket(WebSocket socket) : WebSocket
+    {
+        private static readonly byte[] Update = """{"method":"account/updated","params":{"authMode":"chatgptAuthTokens","reason":"workspaceRoutingReady"}}"""u8.ToArray();
+        private bool _ready;
+        public override WebSocketCloseStatus? CloseStatus => socket.CloseStatus;
+        public override string? CloseStatusDescription => socket.CloseStatusDescription;
+        public override WebSocketState State => socket.State;
+        public override string? SubProtocol => socket.SubProtocol;
+        public override void Abort() => socket.Abort();
+        public override void Dispose() => socket.Dispose();
+        public override Task CloseAsync(WebSocketCloseStatus status, string? description, CancellationToken token) => socket.CloseAsync(status, description, token);
+        public override Task CloseOutputAsync(WebSocketCloseStatus status, string? description, CancellationToken token) => socket.CloseOutputAsync(status, description, token);
+        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken token)
+        {
+            if (!_ready) return socket.ReceiveAsync(buffer, token);
+            _ready = false;
+            Update.CopyTo(buffer.AsSpan());
+            return Task.FromResult(new WebSocketReceiveResult(Update.Length, WebSocketMessageType.Text, true));
+        }
+
+        public override async Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken token)
+        {
+            using var frame = JsonDocument.Parse(buffer.AsMemory());
+            if (ReadString(frame.RootElement, "method") == "initialized") _ready = true;
             await socket.SendAsync(buffer, type, end, token);
         }
     }

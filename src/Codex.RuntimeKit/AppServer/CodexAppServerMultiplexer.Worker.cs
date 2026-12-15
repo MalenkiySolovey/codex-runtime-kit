@@ -24,7 +24,7 @@ public sealed partial class CodexAppServerMultiplexer
         private readonly Dictionary<Guid, JsonElement> _startingThreads = [];
         private readonly Dictionary<Guid, MigrationPhase> _migrationThreads = [];
         private readonly Dictionary<string, ServerCall> _approvals = new(StringComparer.Ordinal);
-        private readonly Task _receive;
+        private Task _receive = Task.CompletedTask;
         private readonly int _processId;
         private readonly DateTimeOffset _startedAt;
         private int _nextId = 1; // Initialize used the first request ID.
@@ -45,8 +45,9 @@ public sealed partial class CodexAppServerMultiplexer
             Generation = generation;
             Scope = scope;
             ProviderId = providerId;
-            _receive = ReceiveAsync();
         }
+
+        public void StartReceiving() => _receive = ReceiveAsync();
 
         public ICodexMultiplexerProcess Native { get; }
         public CodexDesktopThreadScope Scope { get; }

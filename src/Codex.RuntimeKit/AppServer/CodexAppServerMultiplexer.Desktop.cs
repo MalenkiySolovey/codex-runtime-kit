@@ -92,6 +92,7 @@ public sealed partial class CodexAppServerMultiplexer
         private readonly HashSet<string> _optOut = new(StringComparer.Ordinal);
         private readonly Guid _id = Guid.NewGuid();
         private JsonElement? _nativeInitialize;
+        private (JsonElement Frame, DesktopAccountPublication Scope)? _startupRoutingReady;
         private long _nextOffer;
         private long _nextAccountObservation;
         private int _queuedBytes;
@@ -184,7 +185,13 @@ public sealed partial class CodexAppServerMultiplexer
                 lock (_state)
                 {
                     _initialized = Offer(JsonSerializer.SerializeToElement(new { id, result }));
-                    if (_initialized) _host._desktopReady.TrySetResult();
+                    if (_initialized)
+                    {
+                        if (_startupRoutingReady is { } startup)
+                            PublishAccountLocked(startup.Frame, "account/updated", startup.Scope);
+                        _host._desktopReady.TrySetResult();
+                    }
+                    _startupRoutingReady = null;
                 }
             }
             catch (Exception exception) when (IsManagedFailure(exception) || exception is OperationCanceledException)
@@ -290,14 +297,25 @@ public sealed partial class CodexAppServerMultiplexer
         {
             lock (_state)
             {
-                if (_initialized && !_optOut.Contains(method))
+                if (_optOut.Contains(method)) return;
+                if (_initialized) PublishAccountLocked(frame, method, scope);
+                else if (_nativeInitialize is not null && method == "account/updated")
                 {
-                    var observation = method == "account/updated" && Log.IsEnabled() ?
-                        Observation.Capture(Interlocked.Increment(ref _nextAccountObservation), Operation.AccountUpdated,
-                            IsQualifiedAccountHost, frame) : (Observation?)null;
-                    Offer(frame, scope, observation: observation);
+                    // Native can report routing readiness immediately after its own handshake, before
+                    // the Desktop initialize reply. Keep only that notification, not a synthetic snapshot.
+                    if (ReadString(Property(frame, "params"), "reason") == "workspaceRoutingReady")
+                        _startupRoutingReady = (frame.Clone(), scope);
+                    else if (_startupRoutingReady?.Scope == scope) _startupRoutingReady = null;
                 }
             }
+        }
+
+        private void PublishAccountLocked(JsonElement frame, string method, DesktopAccountPublication scope)
+        {
+            var observation = method == "account/updated" && Log.IsEnabled() ?
+                Observation.Capture(Interlocked.Increment(ref _nextAccountObservation), Operation.AccountUpdated,
+                    IsQualifiedAccountHost, frame) : (Observation?)null;
+            Offer(frame, scope, observation: observation);
         }
 
         public bool TryOffer(Worker worker, ServerCall call, JsonElement frame)
