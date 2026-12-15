@@ -6,6 +6,11 @@ namespace Codex.RuntimeKit.AppServer;
 
 public sealed partial class CodexAppServerMultiplexer
 {
+    private static bool ContainsDesktopPreferenceEdits(JsonElement parameters) =>
+        Property(parameters, "edits") is { ValueKind: JsonValueKind.Array } edits &&
+        edits.EnumerateArray().Any(edit => ReadString(edit, "keyPath") is { } key &&
+            (key == "desktop" || key.StartsWith("desktop.", StringComparison.Ordinal)));
+
     private static bool TryReadDesktopPreferenceEdits(JsonElement parameters, out DesktopPreferenceEdit[] edits)
     {
         edits = [];

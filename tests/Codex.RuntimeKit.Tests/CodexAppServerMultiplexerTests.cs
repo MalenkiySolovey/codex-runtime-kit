@@ -984,6 +984,14 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { Edit(contextKey, "true") } }));
         Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { Edit(contextKey, true), Edit("desktop.unreviewed", true) } }));
         Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { Edit(contextKey, true), Edit("model_provider", "fixture") } }));
+        var unsupported = await desktop.CallFrameAsync(write, new
+        {
+            edits = new[] { Edit("desktop.sansFontSize", 15), Edit("desktop.ambient-suggestions-enabled", true) },
+        });
+        Assert.Equal("These native Codex settings cannot be saved in Managed mode. Use Native Codex to change them there.",
+            ReadString(Property(unsupported, "error"), "message"));
+        var mixed = await desktop.CallFrameAsync(write, new { edits = new[] { Edit(contextKey, true), Edit("approval_policy", "never") } });
+        Assert.Equal(ReadString(Property(unsupported, "error"), "message"), ReadString(Property(mixed, "error"), "message"));
 
         layerPath = profile;
         Assert.Null(await desktop.TryCallAsync(write, new { edits = new[] { ru } }));

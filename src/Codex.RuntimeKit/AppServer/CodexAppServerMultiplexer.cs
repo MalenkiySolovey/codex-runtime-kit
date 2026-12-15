@@ -389,6 +389,8 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
                 return await WriteDesktopSandboxModeAsync(connection, sandboxEdit, cancellationToken).ConfigureAwait(false);
             if (TryReadDesktopPreferenceEdits(parameters, out var preferences))
                 return await WriteDesktopPreferencesAsync(connection, preferences, cancellationToken).ConfigureAwait(false);
+            if (ContainsDesktopPreferenceEdits(parameters))
+                throw new CodexMultiplexerException("These native Codex settings cannot be saved in Managed mode. Use Native Codex to change them there.");
             return await ApplyDesktopDefaultsAsync(connection, parameters, cancellationToken).ConfigureAwait(false);
         }
         var scope = Classify(method);
