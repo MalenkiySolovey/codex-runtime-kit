@@ -460,9 +460,10 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             if (OperatingSystem.IsWindows() && path.StartsWith(@"\\?\", StringComparison.Ordinal)) path = path[4..];
             try
             {
-                if (!Path.IsPathFullyQualified(path) || !CodexProfileRevisionStore.PathEquals(Path.GetFullPath(path), expected)) return false;
-                CodexProfileFiles.ValidateLocalPath(expected);
-                return File.Exists(expected);
+                if (!Path.IsPathFullyQualified(path)) return false;
+                // Desktop can echo the verified managed sessions alias, not the canonical main-home spelling.
+                var canonical = bindings.Workspace.ResolveRolloutPath(path);
+                return CodexProfileRevisionStore.PathEquals(canonical, expected) && File.Exists(canonical);
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
             {

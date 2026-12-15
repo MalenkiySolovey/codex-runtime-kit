@@ -473,19 +473,41 @@ public sealed class CodexDesktopThreadScopeTests
             scope.CheckAdmission(Request(1, "thread/start", new { model = "stage7-test-a", config })));
     }
 
-    [Fact]
-    public void StockResumeMayEchoOnlyItsOwnNativeRolloutAndCannotReplaceHistory()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StockResumeMayEchoOnlyItsOwnNativeRolloutAndCannotReplaceHistory(bool mainHistory)
     {
+        if (mainHistory && !OperatingSystem.IsWindows()) return;
         using var directory = new TemporaryDirectory();
-        var workspace = new CodexManagedWorkspace(directory.Path);
+        var nativeHome = Directory.CreateDirectory(Path.Combine(directory.Path, "native")).FullName;
+        var workspace = mainHistory
+            ? new CodexManagedWorkspace(Path.Combine(directory.Path, "managed"), nativeHome, nativeHome)
+            : new CodexManagedWorkspace(nativeHome);
+        try { AssertStockResumeRolloutAdmission(directory, workspace, nativeHome); }
+        finally
+        {
+            if (mainHistory)
+            {
+                Directory.Delete(workspace.SessionsDirectory);
+                Directory.Delete(workspace.ArchivedSessionsDirectory);
+                Directory.Delete(workspace.NativeWriterLocksDirectory);
+            }
+        }
+    }
+
+    private static void AssertStockResumeRolloutAdmission(TemporaryDirectory directory, CodexManagedWorkspace workspace, string nativeHome)
+    {
         var bindings = new CodexThreadBindings(workspace);
         var revision = Revision(Guid.NewGuid());
         var threadId = Guid.NewGuid();
         bindings.BindNativeThread(threadId, revision);
         Directory.CreateDirectory(workspace.SessionsDirectory);
         var rollout = Path.Combine(workspace.SessionsDirectory, "confirmed.jsonl");
+        var canonicalRollout = Path.Combine(nativeHome, "sessions", "confirmed.jsonl");
         var otherRollout = Path.Combine(workspace.SessionsDirectory, "different.jsonl");
-        File.WriteAllText(rollout, "");
+        var outsideRollout = directory.CreateFile("outside/confirmed.jsonl");
+        File.WriteAllText(canonicalRollout, "");
         File.WriteAllText(otherRollout, "");
         using var scope = new CodexDesktopThreadScope(bindings, revision, "openai", "profile-model", Guid.NewGuid());
 
@@ -495,6 +517,8 @@ public sealed class CodexDesktopThreadScopeTests
         scope.InspectNativeFrame(native, JsonSerializer.SerializeToUtf8Bytes(native));
         Assert.False(scope.TryAdmit(Request(3, "thread/resume", new { threadId, path = otherRollout })));
         Assert.False(scope.TryAdmit(Request(4, "thread/resume", new { threadId, path = rollout, history = Array.Empty<object>() })));
+        Assert.False(scope.TryAdmit(Request(6, "thread/resume", new { threadId, path = outsideRollout })));
+        Assert.True(scope.TryAdmit(Request(7, "thread/resume", new { threadId, path = canonicalRollout })));
 
         var request = Request(5, "thread/resume", new
         {
