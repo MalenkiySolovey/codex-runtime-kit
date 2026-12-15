@@ -272,6 +272,48 @@ public sealed class CodexDesktopThreadScopeTests
     }
 
     [Fact]
+    public void DesktopSearchConnectorAllowsOnlyNativeOptOutDuringThreadPreparation()
+    {
+        const string key = "apps.connector_openai_search_service.enabled";
+        using var directory = new TemporaryDirectory();
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        var revision = Revision(Guid.NewGuid());
+        using var qualified = new CodexDesktopThreadScope(bindings, revision, "bound-provider", "bound-model", Guid.NewGuid(),
+            multiplexed: true, hasBrowserToolConfig: true);
+        using var unqualified = new CodexDesktopThreadScope(bindings, revision, "bound-provider", "bound-model", Guid.NewGuid(),
+            multiplexed: true);
+        var config = new Dictionary<string, object?>
+        {
+            ["mcp_servers.node_repl"] = new { command = "desktop-tool" },
+            [key] = false,
+        };
+        var disable = Request(1, "thread/start", new { config });
+        Assert.False(unqualified.TryAdmit(disable));
+        Assert.True(qualified.TryAdmit(disable));
+        using var native = JsonDocument.Parse(qualified.PrepareNativeRequest(disable, JsonSerializer.SerializeToUtf8Bytes(disable)));
+        var sent = native.RootElement.GetProperty("params").GetProperty("config");
+        Assert.False(sent.GetProperty(key).GetBoolean());
+        Assert.False(sent.TryGetProperty("mcp_servers.node_repl", out _));
+
+        foreach (var invalid in new object?[] { true, "false", null, 0, new { enabled = false } })
+        {
+            config[key] = invalid;
+            Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride,
+                qualified.CheckAdmission(Request(2, "thread/start", new { config }), out var rejected));
+            Assert.StartsWith(key + ":", rejected);
+        }
+        config.Remove(key);
+        config["apps.connector_openai_search_service.tools"] = false;
+        Assert.False(qualified.TryAdmit(Request(3, "thread/start", new { config })));
+        config.Remove("apps.connector_openai_search_service.tools");
+        config[key] = false;
+        var threadId = Guid.NewGuid();
+        bindings.BindNativeThread(threadId, revision);
+        Assert.Equal(CodexDesktopThreadScope.Admission.ConfigurationOverride,
+            qualified.CheckAdmission(Request(4, "turn/start", new { threadId, config })));
+    }
+
+    [Fact]
     public void DecemberComposerConfigurationReplaysInOnePass()
     {
         using var directory = new TemporaryDirectory();

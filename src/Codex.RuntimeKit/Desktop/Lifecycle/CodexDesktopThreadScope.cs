@@ -384,8 +384,12 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 return Admission.ConfigurationOverride;
             }
             if (IsDesktopPolicyOverride(property) || IsNativeComposerFeature(property)) continue;
-            // The Store host sends this opt-out when it cannot read the connector's approval configuration.
-            if (hasBrowserToolConfig && property is { Name: "apps.connector_openai_olympic.enabled", Value.ValueKind: JsonValueKind.False })
+            // Preserve native connector opt-outs without granting any connector or tool permissions.
+            if (hasBrowserToolConfig && property is
+                {
+                    Name: "apps.connector_openai_olympic.enabled" or "apps.connector_openai_search_service.enabled",
+                    Value.ValueKind: JsonValueKind.False,
+                })
                 continue;
             if (property.Name != ConfiguredEffort)
             {
@@ -423,7 +427,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             "features.orchestrator_skills" or "features.send_message_to_user_async" or
             "features.code_mode.direct_only_tool_namespaces" or "memories.generate_memories" or "memories.use_memories" or
             "memories.version" or "memories.dual_write" or "thread_unload_delay_secs" or "features.async_compaction" or
-            "apps.connector_openai_pages.tools" or "apps.connector_openai_olympic.enabled" or "mcp_servers.node_repl" or
+            "apps.connector_openai_pages.tools" or "apps.connector_openai_olympic.enabled" or
+            "apps.connector_openai_search_service.enabled" or "mcp_servers.node_repl" or
             "tools.experimental_request_user_input.enabled" => property.Name,
             _ => "unlisted",
         };
