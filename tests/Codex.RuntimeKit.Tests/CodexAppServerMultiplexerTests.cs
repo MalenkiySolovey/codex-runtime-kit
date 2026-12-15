@@ -1217,6 +1217,7 @@ public sealed class CodexAppServerMultiplexerTests
     [InlineData(true, "0.177.1", true, true)]
     [InlineData(false, "0.177.1", true, false)]
     [InlineData(true, NativeVersion, true, false)]
+    [InlineData(true, "0.177.4", true, false)]
     [InlineData(true, "0.177.1", false, false)]
     public async Task OnlyVerifiedDecemberDesktopInternalAuthReadCanReceiveOfficialToken(
         bool verifiedDesktop, string protocolVersion, bool official, bool expectsToken)

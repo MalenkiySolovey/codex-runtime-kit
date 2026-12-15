@@ -216,7 +216,7 @@ public sealed class CodexDesktopLifecycleTests
     public void ParentLifetimeQualification_DoesNotQualifyManagedTransport()
     {
         var installation = new CodexDesktopInstallation(
-            "OpenAI.Codex", "OpenAI.Codex_2p2nqsd0c76g0", "synthetic", "synthetic", "ChatGPT.exe", new Version(26, 1209, 5187, 0));
+            "OpenAI.Codex", "OpenAI.Codex_2p2nqsd0c76g0", "synthetic", "synthetic", "ChatGPT.exe", new Version(26, 1123, 12889, 0));
 
         Assert.Equal(OperatingSystem.IsWindows(), CodexDesktopParentLifetime.IsSupported(installation));
         Assert.False(CodexManagedDesktopBackend.Supports(installation));
@@ -273,6 +273,8 @@ public sealed class CodexDesktopLifecycleTests
     [InlineData("26.1123.13984.0", "app.asar", null)]
     [InlineData("26.1201.5006.0", "webview.asar", "/assets/348410.814aad19a5.js")]
     [InlineData("26.1201.5007.0", "app.asar", null)]
+    [InlineData("26.1209.5187.0", "webview.asar", "/assets/348410.16b721b2ab.js")]
+    [InlineData("26.1209.5188.0", "app.asar", null)]
     public void ManagedDesktopTransportRequiresAnExactBuild(string build, string archive, string? runtimeEntry)
     {
         var version = Version.Parse(build);
@@ -282,7 +284,7 @@ public sealed class CodexDesktopLifecycleTests
         Assert.Equal(archive, CodexManagedDesktopRecipe.RendererArchiveName(version));
         var recipe = CodexManagedDesktopRecipe.For(version);
         Assert.Equal(runtimeEntry, recipe?.ManagedProfilesRuntimeEntry);
-        Assert.Equal(build == "26.1201.5006.0", recipe?.HasComposerFeatureConfig == true);
+        Assert.Equal(build is "26.1201.5006.0" or "26.1209.5187.0", recipe?.HasComposerFeatureConfig == true);
         Assert.Equal(OperatingSystem.IsWindows() && runtimeEntry is not null, CodexManagedDesktopBackend.Supports(installation));
     }
 
