@@ -16,8 +16,10 @@ namespace Codex.RuntimeKit.Tests;
 
 public sealed class CodexAppServerMultiplexerTests
 {
-    [Fact]
-    public async Task DesktopProjectsUseOneRegistryAndRefuseStaleMetadataOrUnrelatedThreadChanges()
+    [Theory]
+    [InlineData("0.177.1")]
+    [InlineData("0.177.4")]
+    public async Task DesktopProjectsUseOneRegistryAndRefuseStaleMetadataOrUnrelatedThreadChanges(string protocolVersion)
     {
         var id = Guid.NewGuid();
         var threadId = Guid.NewGuid();
@@ -26,19 +28,23 @@ public sealed class CodexAppServerMultiplexerTests
         object Respond(string method, JsonElement parameters)
         {
             calls.Enqueue(method);
+            if (method == "project/list") return new { data = new[] { Project() } };
             if (method == "thread/metadata/update") return new { thread = new { id = threadId } };
             if (method == "project/import") Assert.Single(parameters.GetProperty("threads").EnumerateArray());
-            return new { project = new { id, name = "P", roots = Array.Empty<object>(), metadata = new { value = metadata } } };
+            return new { project = Project() };
         }
-        await using var fixture = new Fixture(workspaceConfigRpc: Respond, protocolVersion: "0.177.1");
+        object Project() => new { id, name = "P", roots = Array.Empty<object>(), metadata = new { value = metadata } };
+        await using var fixture = new Fixture(workspaceConfigRpc: Respond, protocolVersion: protocolVersion);
         await using var desktop = await fixture.OpenDesktopAsync();
+        Assert.Single((await desktop.CallAsync("project/list", new { })).GetProperty("data").EnumerateArray());
+        await desktop.CallAsync("project/update", new { projectId = id, name = "listed" });
         await desktop.CallAsync("project/create", new { name = "P", roots = Array.Empty<object>(), idempotencyKey = "p" });
         await desktop.CallAsync("project/import", new { name = "P", threads = new[] { threadId, threadId }, idempotencyKey = "p" });
         await desktop.CallAsync("thread/metadata/update", new { threadId, projectId = id });
         await desktop.CallAsync("project/move", new { projectId = id });
         metadata = "concurrent";
         Assert.Null(await desktop.TryCallAsync("project/update", new { projectId = id, metadata = new { value = "stale" } }));
-        Assert.DoesNotContain("project/update", calls);
+        Assert.Equal(1, calls.Count(m => m == "project/update"));
         Assert.Null(await desktop.TryCallAsync("thread/metadata/update", new { threadId, projectId = id, gitInfo = new { branch = "x" } }));
         Assert.Equal(1, calls.Count(m => m == "thread/metadata/update"));
         await desktop.CallAsync("project/read", new { projectId = id });
@@ -46,6 +52,20 @@ public sealed class CodexAppServerMultiplexerTests
         await desktop.CallAsync("project/delete", new { projectId = id });
         Assert.Contains("project/delete", calls);
         Assert.All(fixture.Processes.Values, process => Assert.DoesNotContain("project/create", process.Methods));
+    }
+
+    [Fact]
+    public async Task DesktopProjectsDoNotEnableWritesOnAnUnqualifiedProtocol()
+    {
+        var calls = new ConcurrentQueue<string>();
+        await using var fixture = new Fixture(protocolVersion: "0.177.5", workspaceConfigRpc: (method, _) =>
+        {
+            calls.Enqueue(method);
+            return new { };
+        });
+        await using var desktop = await fixture.OpenDesktopAsync();
+        Assert.Null(await desktop.TryCallAsync("project/create", new { name = "P", roots = Array.Empty<object>() }));
+        Assert.Empty(calls);
     }
 
     [Fact]

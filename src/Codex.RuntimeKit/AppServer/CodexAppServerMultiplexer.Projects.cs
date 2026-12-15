@@ -11,11 +11,12 @@ public sealed partial class CodexAppServerMultiplexer
     // serialize this registry with chat replacement. No independent sync writer.
     private readonly Dictionary<Guid, string> _observedProjects = [];
     private Guid _projectConnection;
+    private bool SupportsWorkspaceProjects => _protocolVersion is "0.177.1" or "0.177.4";
 
     private async Task<JsonElement> RouteProjectAsync(string method, JsonElement parameters, Guid? connection,
         CancellationToken cancellationToken)
     {
-        if (_protocolVersion != "0.177.1" || _startWorkspaceReader is null || connection is null ||
+        if (!SupportsWorkspaceProjects || _startWorkspaceReader is null || connection is null ||
             Volatile.Read(ref _desktop) is not { } desktop || desktop.Id != connection)
             throw new CodexMultiplexerException("Project changes require a verified Desktop workspace.");
 

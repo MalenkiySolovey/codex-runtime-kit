@@ -347,7 +347,7 @@ public sealed partial class CodexAppServerMultiplexer : IAsyncDisposable
         try
         {
             if (Classify(method) == CodexRpcScope.ProjectWrite ||
-                (_protocolVersion == "0.177.1" && desktopConnection.HasValue && method is "project/list" or "project/read"))
+                (SupportsWorkspaceProjects && desktopConnection.HasValue && method is "project/list" or "project/read"))
                 return await RouteProjectAsync(method, parameters, desktopConnection, cancellationToken).ConfigureAwait(false);
             if (method is "thread/list" or "thread/loaded/list")
             {
