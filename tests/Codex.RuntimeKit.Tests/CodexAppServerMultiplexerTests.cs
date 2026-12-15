@@ -1296,6 +1296,7 @@ public sealed class CodexAppServerMultiplexerTests
     [Theory]
     [InlineData(true, "0.177.1", true)]
     [InlineData(false, "0.177.1", false)]
+    [InlineData(true, "0.177.4", false)]
     [InlineData(true, NativeVersion, false)]
     public async Task WorkspaceRoutingRequirementsFollowTheGlobalAccountOnlyForTheQualifiedDesktopRequest(
         bool verifiedDesktop, string protocolVersion, bool expectsGlobal)
