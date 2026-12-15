@@ -71,6 +71,23 @@ internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string 
             throw new NotSupportedException("The installed App Server does not match the qualified Desktop build.");
         return executable;
     }
+
+    internal async Task<bool> VerifyArchivesAsync(CodexDesktopInstallation installation, CancellationToken token)
+    {
+        if (!new CodexDesktopDiscovery().IsVerifiedInstallation(installation)) return false;
+        var resources = Path.Combine(Path.GetDirectoryName(installation.ExecutablePath)!, "resources");
+        return await MatchesAsync("app.asar", AppArchiveSha256).ConfigureAwait(false) &&
+            (WebviewArchiveSha256 is not { } expected || await MatchesAsync("webview.asar", expected).ConfigureAwait(false));
+
+        async Task<bool> MatchesAsync(string name, string expected)
+        {
+            var path = Path.Combine(resources, name);
+            if (!File.Exists(path)) return false;
+            CodexProfileFiles.ValidateLocalPath(path);
+            await using var file = File.OpenRead(path);
+            return Convert.ToHexString(await SHA256.HashDataAsync(file, token).ConfigureAwait(false)) == expected;
+        }
+    }
 }
 
 public sealed record CodexDesktopCompatibilityRule(

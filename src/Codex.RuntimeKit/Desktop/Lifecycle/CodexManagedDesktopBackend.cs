@@ -107,6 +107,12 @@ public sealed class CodexManagedDesktopBackend : IAsyncDisposable
         Guid? defaultProfileId, string project, string workerDirectory, IAppServerProcessLifecycleObserver? observer = null,
         CancellationToken cancellationToken = default)
     {
+        var recipe = CodexManagedDesktopRecipe.For(installation.Version);
+        if (!OperatingSystem.IsWindows() || recipe is null)
+            throw new NotSupportedException("The installed Desktop has no qualified multi-provider App Server contract.");
+        // The native host can request credentials before a renderer attaches.
+        if (!await recipe.VerifyArchivesAsync(installation, cancellationToken).ConfigureAwait(false))
+            throw new NotSupportedException("The installed Desktop archives do not match the qualified App Server host.");
         var multiplexer = new CodexAppServerMultiplexer(installation, workspace, store, profiles,
             defaultProfileId, project, workerDirectory, observer);
         multiplexer.RequireDesktopDraftStarts();

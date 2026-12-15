@@ -1,10 +1,14 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
+using Codex.RuntimeKit.AppServer;
+using Codex.RuntimeKit.Configuration;
 using Codex.RuntimeKit.Desktop.Compatibility;
 using Codex.RuntimeKit.Desktop.DebugTransport;
 using Codex.RuntimeKit.Desktop.Discovery;
 using Codex.RuntimeKit.Desktop.Lifecycle;
+using Codex.RuntimeKit.Lifecycle;
 using Codex.RuntimeKit.Tests.TestSupport;
 using Xunit;
 
@@ -218,6 +222,50 @@ public sealed class CodexDesktopLifecycleTests
         Assert.False(CodexManagedDesktopBackend.Supports(installation));
     }
 
+    [Fact]
+    public async Task ManagedTransportRejectsUnverifiedHostArchivesBeforeOpeningTheWorkspace()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var temp = new TemporaryDirectory();
+        var installation = CreateInstallation(temp.Path, "26.1209.2770.0");
+        var resources = Path.Combine(Path.GetDirectoryName(installation.ExecutablePath)!, "resources");
+        Directory.CreateDirectory(resources);
+        File.WriteAllText(Path.Combine(resources, "app.asar"), "fixture archive with the wrong hash");
+        var workspace = new CodexManagedWorkspace(Path.Combine(temp.Path, "shared-workspace"));
+        var store = new CodexProfileRevisionStore(Path.Combine(temp.Path, "revisions"), Path.Combine(temp.Path, "catalogs"),
+            new TestConfigFileSystem());
+
+        var failure = await Assert.ThrowsAsync<NotSupportedException>(() => CodexManagedDesktopBackend.StartMultiplexerAsync(
+            installation, workspace, store, Array.Empty<CodexMultiplexerRegistration>(), defaultProfileId: null,
+            temp.Path, Path.Combine(temp.Path, "workers")));
+
+        Assert.Contains("Desktop archives", failure.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(workspace.RootDirectory));
+    }
+
+    [Fact]
+    public async Task ArchiveVerificationRequiresBothPinnedArchivesOnSplitBuilds()
+    {
+        using var temp = new TemporaryDirectory();
+        var installation = CreateInstallation(temp.Path, "26.1209.2770.0");
+        var resources = Path.Combine(Path.GetDirectoryName(installation.ExecutablePath)!, "resources");
+        Directory.CreateDirectory(resources);
+        var host = Path.Combine(resources, "app.asar");
+        var webview = Path.Combine(resources, "webview.asar");
+        File.WriteAllBytes(host, "host"u8.ToArray());
+        var recipe = CodexManagedDesktopRecipe.For(installation.Version)! with
+        {
+            AppArchiveSha256 = Convert.ToHexString(SHA256.HashData("host"u8)),
+            WebviewArchiveSha256 = Convert.ToHexString(SHA256.HashData("renderer"u8)),
+        };
+
+        Assert.False(await recipe.VerifyArchivesAsync(installation, CancellationToken.None));
+        File.WriteAllBytes(webview, "renderer"u8.ToArray());
+        Assert.True(await recipe.VerifyArchivesAsync(installation, CancellationToken.None));
+        File.WriteAllBytes(host, "wrong host"u8.ToArray());
+        Assert.False(await recipe.VerifyArchivesAsync(installation, CancellationToken.None));
+    }
+
     [Theory]
     [InlineData("26.1120.6357.0", "app.asar", "/assets/348410.f0081c7d18.js")]
     [InlineData("26.1123.12889.0", "webview.asar", null)]
@@ -347,15 +395,15 @@ public sealed class CodexDesktopLifecycleTests
         PackageIdentities = [Identity],
     });
 
-    private static CodexDesktopInstallation CreateInstallation(string root)
+    private static CodexDesktopInstallation CreateInstallation(string root, string version = "26.1117.3838.0")
     {
-        var packageRoot = Path.Combine(root, "OpenAI.Codex_26.1117.3838.0_x64__2p2nqsd0c76g0");
+        var packageRoot = Path.Combine(root, $"OpenAI.Codex_{version}_x64__2p2nqsd0c76g0");
         var executablePath = Path.Combine(packageRoot, "app", "ChatGPT.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(executablePath)!);
         File.WriteAllText(executablePath, "synthetic executable");
-        File.WriteAllText(Path.Combine(packageRoot, "AppxManifest.xml"), """
+        File.WriteAllText(Path.Combine(packageRoot, "AppxManifest.xml"), $$"""
             <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
-              <Identity Name="OpenAI.Codex" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" Version="26.1117.3838.0" />
+              <Identity Name="OpenAI.Codex" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" Version="{{version}}" />
               <Applications><Application Id="App" Executable="app/ChatGPT.exe" /></Applications>
             </Package>
             """);

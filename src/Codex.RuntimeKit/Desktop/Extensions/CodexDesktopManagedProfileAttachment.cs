@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
 using System.Text.Json;
 using Codex.RuntimeKit.AppServer;
 using Codex.RuntimeKit.Configuration;
@@ -39,7 +38,7 @@ public sealed class CodexDesktopManagedProfileAttachment
         ArgumentNullException.ThrowIfNull(readLabels);
         ArgumentNullException.ThrowIfNull(selectDefault);
         var recipe = CodexManagedDesktopRecipe.For(installation.Version);
-        if (recipe is null || !await VerifyArchivesAsync(installation, recipe, cancellationToken).ConfigureAwait(false))
+        if (recipe is null || !await recipe.VerifyArchivesAsync(installation, cancellationToken).ConfigureAwait(false))
             return new(CodexDesktopExtensionResultState.Rejected, "desktop.managed-profiles.version-unverified");
 
         using var resource = typeof(CodexDesktopManagedProfileAttachment).Assembly.GetManifestResourceStream(ResourceName);
@@ -514,24 +513,6 @@ public sealed class CodexDesktopManagedProfileAttachment
 
     private static string AppendState(string? label, string english, string russian) =>
         $"{label ?? "Codex"} · {(System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru" ? russian : english)}";
-
-    private static async Task<bool> VerifyArchivesAsync(CodexDesktopInstallation installation, CodexManagedDesktopRecipe recipe,
-        CancellationToken token)
-    {
-        if (!new CodexDesktopDiscovery().IsVerifiedInstallation(installation)) return false;
-        var resources = Path.Combine(Path.GetDirectoryName(installation.ExecutablePath)!, "resources");
-        return await MatchesAsync("app.asar", recipe.AppArchiveSha256).ConfigureAwait(false) &&
-            (recipe.WebviewArchiveSha256 is not { } expected || await MatchesAsync("webview.asar", expected).ConfigureAwait(false));
-
-        async Task<bool> MatchesAsync(string name, string expected)
-        {
-            var path = Path.Combine(resources, name);
-            if (!File.Exists(path)) return false;
-            CodexProfileFiles.ValidateLocalPath(path);
-            await using var file = File.OpenRead(path);
-            return Convert.ToHexString(await SHA256.HashDataAsync(file, token).ConfigureAwait(false)) == expected;
-        }
-    }
 
     private sealed record View(string Key, Guid? ThreadId, string? DraftId);
     private sealed record DefaultsRequest(Guid ConnectionId, long AdmissionRevision, Guid RequestId, Guid ProfileId, View? Composer);
