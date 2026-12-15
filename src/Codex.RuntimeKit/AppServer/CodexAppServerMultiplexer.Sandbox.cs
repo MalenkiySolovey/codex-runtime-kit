@@ -12,6 +12,7 @@ public sealed partial class CodexAppServerMultiplexer
     private SandboxSetup? _sandboxSetup;
     private CompletedSandboxSetup? _completedSandboxSetup;
     private SandboxModeReload? _sandboxModeNeedsReload;
+    private bool SupportsDesktopSandboxSetup => _protocolVersion is "0.177.1" or "0.177.4";
 
     private sealed record SandboxSetup(DesktopClient Desktop, Worker Worker, string Mode, long AccountRevision);
     private sealed record CompletedSandboxSetup(SandboxSetup Setup, long CompletedAt);
@@ -23,7 +24,7 @@ public sealed partial class CodexAppServerMultiplexer
     private async Task<JsonElement> StartDesktopSandboxSetupAsync(JsonElement parameters, Guid? connection,
         CancellationToken cancellationToken)
     {
-        if (_protocolVersion != "0.177.1" || connection is not { } id ||
+        if (!SupportsDesktopSandboxSetup || connection is not { } id ||
             Volatile.Read(ref _desktop) is not { IsClosing: false, Initialized: true } desktop || desktop.Id != id)
             throw new CodexMultiplexerException("Windows setup requires the supported Managed Desktop connection.");
         if (parameters.ValueKind != JsonValueKind.Object ||

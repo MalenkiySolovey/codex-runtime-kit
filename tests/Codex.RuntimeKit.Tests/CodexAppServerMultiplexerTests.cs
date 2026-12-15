@@ -1324,10 +1324,12 @@ public sealed class CodexAppServerMultiplexerTests
         Assert.Equal(expectsGlobal ? 2 : 3, fixture.Processes[fixture.B].Methods.Count(value => value == method));
     }
 
-    [Fact]
-    public async Task WindowsSetupUsesTheStartupWorkerAndOnlyItsRealCompletion()
+    [Theory]
+    [InlineData("0.177.1")]
+    [InlineData("0.177.4")]
+    public async Task WindowsSetupUsesTheStartupWorkerAndOnlyItsRealCompletion(string protocolVersion)
     {
-        await using var fixture = new Fixture(protocolVersion: "0.177.1");
+        await using var fixture = new Fixture(protocolVersion: protocolVersion);
         await using var desktop = await fixture.OpenDesktopAsync();
         var left = fixture.Processes[fixture.A];
         await fixture.Router.RequestAsync("model/list", profileId: fixture.B, cancellationToken: fixture.Token);
@@ -1350,9 +1352,11 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task WindowsSetupPersistsOnlyTheModeConfirmedByTheCurrentStartupWorker(bool activeTurn)
+    [InlineData("0.177.1", false)]
+    [InlineData("0.177.1", true)]
+    [InlineData("0.177.4", false)]
+    [InlineData("0.177.4", true)]
+    public async Task WindowsSetupPersistsOnlyTheModeConfirmedByTheCurrentStartupWorker(string protocolVersion, bool activeTurn)
     {
         var path = string.Empty;
         var version = 0;
@@ -1376,7 +1380,7 @@ public sealed class CodexAppServerMultiplexerTests
             return new { status = "ok", version = $"v{++version}", filePath = path };
         }
 
-        await using var fixture = new Fixture(protocolVersion: "0.177.1", workspaceConfigRpc: WorkspaceConfig,
+        await using var fixture = new Fixture(protocolVersion: protocolVersion, workspaceConfigRpc: WorkspaceConfig,
             durableRollouts: true, savedSandboxMode: () => savedMode);
         path = fixture.WorkspaceConfigPath;
         await using var desktop = await fixture.OpenDesktopAsync();
@@ -1440,6 +1444,15 @@ public sealed class CodexAppServerMultiplexerTests
             Assert.Equal(preserved, ReadThreadId(await restarted.CallAsync("thread/read", new { threadId = preserved })));
         Assert.Same(neighbor, fixture.Processes[fixture.B]);
         Assert.Equal(1, version);
+    }
+
+    [Fact]
+    public async Task WindowsSetupDoesNotAdmitAnUnqualifiedProtocol()
+    {
+        await using var fixture = new Fixture(protocolVersion: "0.177.5");
+        await using var desktop = await fixture.OpenDesktopAsync();
+        Assert.Null(await desktop.TryCallAsync("windowsSandbox/setupStart", new { mode = "unelevated" }));
+        Assert.All(fixture.Processes.Values, worker => Assert.DoesNotContain("windowsSandbox/setupStart", worker.Methods));
     }
 
     [Fact]
