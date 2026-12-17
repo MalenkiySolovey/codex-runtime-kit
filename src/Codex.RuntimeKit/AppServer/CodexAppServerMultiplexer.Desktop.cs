@@ -269,7 +269,8 @@ public sealed partial class CodexAppServerMultiplexer
             var parameters = Property(frame, "params");
             // Only the pinned, PID-verified Store App Server host owns the reserved internal request namespace.
             // A normal RPC, renderer route or in-process consumer cannot opt into credential-bearing replies.
-            var qualifiedHost = IsQualifiedAccountHost;
+            var qualifiedTokenHost = IsQualifiedAccountHost;
+            var qualifiedRoutingHost = CanRouteWorkspaceRequirements;
             var internalAuth = IsInternalDesktopAuthRead(method, id, parameters);
             var internalRequirements = IsInternalDesktopRoutingRequirementsRead(method, id, parameters);
             var operation = method switch
@@ -285,8 +286,8 @@ public sealed partial class CodexAppServerMultiplexer
             {
                 CodexThreadBinding? routedOwner = null;
                 var response = await _host.RouteAsync(method, parameters, null, null, _stop.Token,
-                    owner => routedOwner = owner, _id, publication => account = publication, qualifiedHost && internalAuth,
-                    qualifiedHost && internalRequirements).ConfigureAwait(false);
+                    owner => routedOwner = owner, _id, publication => account = publication, qualifiedTokenHost && internalAuth,
+                    qualifiedRoutingHost && internalRequirements).ConfigureAwait(false);
                 lock (_state)
                 {
                     // Serialize the last owner check with the replacement notification, not just with the native RPC.
@@ -312,10 +313,14 @@ public sealed partial class CodexAppServerMultiplexer
             }
 
             Observation? Observe(JsonElement reply, bool rejected) => sequence == 0 ? null :
-                Observation.Capture(sequence, operation, qualifiedHost, reply, rejected);
+                Observation.Capture(sequence, operation,
+                    operation == Operation.RoutingRequirements ? qualifiedRoutingHost : qualifiedTokenHost, reply, rejected);
         }
 
         private bool IsQualifiedAccountHost => _verifiedInstalledDesktop && _host._protocolVersion == "0.177.1";
+
+        private bool CanRouteWorkspaceRequirements => _verifiedInstalledDesktop &&
+            _host._protocolVersion is "0.177.1" or "0.177.4";
 
         private bool StillOwns(CodexThreadBinding? owner) => owner is null || _host.FindThreadOwner(owner.ThreadId) == owner;
 

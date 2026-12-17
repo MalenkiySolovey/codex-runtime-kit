@@ -1296,7 +1296,9 @@ public sealed class CodexAppServerMultiplexerTests
     [Theory]
     [InlineData(true, "0.177.1", true)]
     [InlineData(false, "0.177.1", false)]
-    [InlineData(true, "0.177.4", false)]
+    [InlineData(true, "0.177.4", true)]
+    [InlineData(false, "0.177.4", false)]
+    [InlineData(true, "0.178.0-alpha.5", false)]
     [InlineData(true, NativeVersion, false)]
     public async Task WorkspaceRoutingRequirementsFollowTheGlobalAccountOnlyForTheQualifiedDesktopRequest(
         bool verifiedDesktop, string protocolVersion, bool expectsGlobal)
@@ -1310,19 +1312,23 @@ public sealed class CodexAppServerMultiplexerTests
         var account = await desktop.CallAsync("account/read", new { refreshToken = false });
         Assert.Equal(fixture.A.ToString("D"), ReadString(Property(account, "account"), "email"));
 
-        async Task ReadHostRequirementsAsync(object? parameters)
+        async Task ReadHostRequirementsAsync(bool includeParams, object? parameters = null)
         {
             var id = $"{method}:{Guid.NewGuid():D}";
-            await desktop.SendAsync(new { id, method, @params = parameters });
+            if (includeParams)
+                await desktop.SendAsync(new { id, method, @params = parameters });
+            else
+                await desktop.SendAsync(new { id, method });
             var frame = await desktop.ReadAsync(message => ReadString(message, "id") == id);
             Assert.Equal(JsonValueKind.Object, Property(frame, "result").ValueKind);
         }
 
-        await ReadHostRequirementsAsync(new { });
-        await ReadHostRequirementsAsync(null);
+        await ReadHostRequirementsAsync(includeParams: true, new { });
+        await ReadHostRequirementsAsync(includeParams: false);
+        await ReadHostRequirementsAsync(includeParams: true);
         await desktop.CallAsync(method, new { });
         Assert.Equal(expectsGlobal ? 1 : 0, fixture.Processes[fixture.A].Methods.Count(value => value == method));
-        Assert.Equal(expectsGlobal ? 2 : 3, fixture.Processes[fixture.B].Methods.Count(value => value == method));
+        Assert.Equal(expectsGlobal ? 3 : 4, fixture.Processes[fixture.B].Methods.Count(value => value == method));
     }
 
     [Theory]
