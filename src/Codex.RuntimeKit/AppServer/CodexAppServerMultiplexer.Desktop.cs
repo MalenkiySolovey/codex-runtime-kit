@@ -320,7 +320,7 @@ public sealed partial class CodexAppServerMultiplexer
         private bool IsQualifiedAccountHost => _verifiedInstalledDesktop && _host._protocolVersion == "0.177.1";
 
         private bool CanRouteWorkspaceRequirements => _verifiedInstalledDesktop &&
-            _host._protocolVersion is "0.177.1" or "0.177.4";
+            _host._protocolVersion is "0.177.1" or "0.177.4" or "0.179.0-alpha.5.1";
 
         private bool StillOwns(CodexThreadBinding? owner) => owner is null || _host.FindThreadOwner(owner.ThreadId) == owner;
 

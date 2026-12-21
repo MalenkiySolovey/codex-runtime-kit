@@ -1238,6 +1238,7 @@ public sealed class CodexAppServerMultiplexerTests
     [InlineData(false, "0.177.1", true, false)]
     [InlineData(true, NativeVersion, true, false)]
     [InlineData(true, "0.177.4", true, false)]
+    [InlineData(true, "0.179.0-alpha.5.1", true, false)]
     [InlineData(true, "0.177.1", false, false)]
     public async Task OnlyVerifiedDecemberDesktopInternalAuthReadCanReceiveOfficialToken(
         bool verifiedDesktop, string protocolVersion, bool official, bool expectsToken)
@@ -1299,6 +1300,8 @@ public sealed class CodexAppServerMultiplexerTests
     [InlineData(true, "0.177.4", true)]
     [InlineData(false, "0.177.4", false)]
     [InlineData(true, "0.178.0-alpha.5", false)]
+    [InlineData(true, "0.179.0-alpha.5.1", true)]
+    [InlineData(false, "0.179.0-alpha.5.1", false)]
     [InlineData(true, NativeVersion, false)]
     public async Task WorkspaceRoutingRequirementsFollowTheGlobalAccountOnlyForTheQualifiedDesktopRequest(
         bool verifiedDesktop, string protocolVersion, bool expectsGlobal)
