@@ -1335,6 +1335,60 @@ public sealed class CodexAppServerMultiplexerTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CurrentStoreWorkspaceDiscoveryKeepsGlobalChatGptSeparateFromApiDraft(bool apiDraft)
+    {
+        await using var fixture = new Fixture(officialProfiles: true, protocolVersion: "0.179.0-alpha.5.1", apiDraftProfile: true);
+        await using var desktop = await fixture.OpenDesktopAsync(verifiedInstalledDesktop: true);
+        var connection = Assert.IsType<Guid>(fixture.Router.GetDesktopStatus().ConnectionId);
+        fixture.Router.SetDesktopComposer(connection, fixture.Router.ReadAdmission().Revision, null, apiDraft ? fixture.B : fixture.A);
+
+        const string requirements = "configRequirements/read";
+        async Task ReadRequirementsAsync(bool discovery)
+        {
+            var id = $"{requirements}:{Guid.NewGuid():D}";
+            if (discovery) await desktop.SendAsync(new { id, method = requirements, @params = new { } });
+            else await desktop.SendAsync(new { id, method = requirements });
+            var response = await desktop.ReadAsync(frame => ReadString(frame, "id") == id);
+            Assert.Equal(JsonValueKind.Object, Property(response, "result").ValueKind);
+        }
+
+        var statusId = $"desktop-auth:{Guid.NewGuid():D}";
+        await desktop.SendAsync(new { id = statusId, method = "getAuthStatus", @params = new { includeToken = true } });
+        var status = Property(await desktop.ReadAsync(frame => ReadString(frame, "id") == statusId), "result");
+        Assert.Equal("chatgptAuthTokens", ReadString(status, "authMethod"));
+        Assert.False(status.TryGetProperty("authToken", out _));
+        Assert.False(Assert.Single(fixture.Processes[fixture.A].AuthParameters).GetProperty("includeToken").GetBoolean());
+
+        // Probe the discovery routes independently of whether the native host elected to call them.
+        var account = await desktop.CallAsync("account/read", new { refreshToken = false });
+        Assert.Equal("chatgpt", ReadString(Property(account, "account"), "type"));
+        Assert.Equal(fixture.A.ToString("D"), ReadString(Property(account, "account"), "email"));
+        await ReadRequirementsAsync(discovery: true);
+        Assert.False(fixture.Processes.ContainsKey(fixture.B));
+
+        await ReadRequirementsAsync(discovery: false);
+        await desktop.CallAsync("model/list", new { });
+        var global = fixture.Processes[fixture.A];
+        Assert.Single(global.Methods, method => method == "account/read");
+        Assert.Equal(apiDraft ? 1 : 2, global.Methods.Count(method => method == requirements));
+        if (apiDraft)
+        {
+            var api = fixture.Processes[fixture.B];
+            Assert.Single(api.Methods, method => method == requirements);
+            Assert.Single(api.Methods, method => method == "model/list");
+            Assert.DoesNotContain(api.Methods, method => method is "account/read" or "getAuthStatus");
+            Assert.DoesNotContain(global.Methods, method => method == "model/list");
+        }
+        else
+        {
+            Assert.Single(global.Methods, method => method == "model/list");
+            Assert.False(fixture.Processes.ContainsKey(fixture.B));
+        }
+    }
+
+    [Theory]
     [InlineData("0.177.1")]
     [InlineData("0.177.4")]
     public async Task WindowsSetupUsesTheStartupWorkerAndOnlyItsRealCompletion(string protocolVersion)
@@ -1661,14 +1715,14 @@ public sealed class CodexAppServerMultiplexerTests
         public Fixture(int extraProfiles = 0, bool allEnabled = true, bool withDefaults = false, bool officialProfiles = false,
             bool apiUsage = false, Func<string, JsonElement, object>? workspaceConfigRpc = null,
             TimeProvider? draftTimeProvider = null, bool durableRollouts = false, string protocolVersion = NativeVersion,
-            Func<string?>? savedSandboxMode = null, bool startupAccountUpdate = false)
+            Func<string?>? savedSandboxMode = null, bool startupAccountUpdate = false, bool apiDraftProfile = false)
         {
             var profileRoot = Path.Combine(_directory.Path, "profiles");
             var catalogRoot = Path.Combine(_directory.Path, "catalogs");
             var store = new CodexProfileRevisionStore(Path.Combine(_directory.Path, "revisions"),
                 catalogRoot, new TestConfigFileSystem());
             var handshakeProfile = apiUsage ? Guid.NewGuid() : A;
-            bool IsFixtureApi(Guid id) => apiUsage && (id == A || id == B);
+            bool IsFixtureApi(Guid id) => (apiUsage && (id == A || id == B)) || (apiDraftProfile && id == B);
             CodexProfileFiles Files(Guid id) => new(profileRoot, id, IsFixtureApi(id));
             CodexMultiplexerProfile Profile(Guid id)
             {
