@@ -275,6 +275,9 @@ public sealed class CodexDesktopLifecycleTests
     [InlineData("26.1201.5007.0", "app.asar", null)]
     [InlineData("26.1209.5187.0", "webview.asar", "/assets/348410.16b721b2ab.js")]
     [InlineData("26.1209.5188.0", "app.asar", null)]
+    [InlineData("26.1212.5555.0", "app.asar", null)]
+    [InlineData("26.1215.5372.0", "webview.asar", "/assets/348410.0ea93ce533.js")]
+    [InlineData("26.1215.5373.0", "app.asar", null)]
     public void ManagedDesktopTransportRequiresAnExactBuild(string build, string archive, string? runtimeEntry)
     {
         var version = Version.Parse(build);
@@ -284,6 +287,8 @@ public sealed class CodexDesktopLifecycleTests
         Assert.Equal(archive, CodexManagedDesktopRecipe.RendererArchiveName(version));
         var recipe = CodexManagedDesktopRecipe.For(version);
         Assert.Equal(runtimeEntry, recipe?.ManagedProfilesRuntimeEntry);
+        Assert.Equal(build == "26.1215.5372.0", recipe?.UsesDirectComposerScopeLookup == true);
+        if (build == "26.1215.5372.0") Assert.True(recipe!.HasBrowserToolConfig);
         Assert.Equal(build is "26.1201.5006.0" or "26.1209.5187.0", recipe?.HasComposerFeatureConfig == true);
         Assert.Equal(OperatingSystem.IsWindows() && runtimeEntry is not null, CodexManagedDesktopBackend.Supports(installation));
     }

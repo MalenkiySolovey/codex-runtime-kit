@@ -314,6 +314,38 @@ public sealed class CodexDesktopThreadScopeTests
     }
 
     [Fact]
+    public void QualifiedDesktopContextDefaultsDelegateOptOutButNotLegacyToolPermissions()
+    {
+        using var directory = new TemporaryDirectory();
+        var bindings = new CodexThreadBindings(new(directory.Path));
+        var revision = Revision(Guid.NewGuid());
+        using var qualified = new CodexDesktopThreadScope(bindings, revision, "bound-provider", "bound-model", Guid.NewGuid(),
+            multiplexed: true, hasDesktopContextDefaults: true);
+        using var unqualified = new CodexDesktopThreadScope(bindings, revision, "bound-provider", "bound-model", Guid.NewGuid(),
+            multiplexed: true);
+        const string time = "include_environment_context_time";
+        const string tools = "mcp_servers.codex_app.enabled_tools";
+        var config = new Dictionary<string, object?> { [time] = false, [tools] = new[] { "fixture-tool" } };
+        var start = Request(1, "thread/start", new { config });
+        Assert.False(unqualified.TryAdmit(start));
+        Assert.True(qualified.TryAdmit(start));
+        using var request = JsonDocument.Parse(qualified.PrepareNativeRequest(start, JsonSerializer.SerializeToUtf8Bytes(start)));
+        var forwarded = request.RootElement.GetProperty("params").GetProperty("config");
+        Assert.False(forwarded.GetProperty(time).GetBoolean());
+        Assert.False(forwarded.TryGetProperty(tools, out _));
+
+        config[time] = true;
+        Assert.False(qualified.TryAdmit(Request(2, "thread/start", new { config })));
+        config[time] = false;
+        config[tools] = "fixture-tool";
+        Assert.False(qualified.TryAdmit(Request(3, "thread/start", new { config })));
+        config.Remove(tools);
+        var threadId = Guid.NewGuid();
+        bindings.BindNativeThread(threadId, revision);
+        Assert.False(qualified.TryAdmit(Request(4, "turn/start", new { threadId, config })));
+    }
+
+    [Fact]
     public void DecemberComposerConfigurationReplaysInOnePass()
     {
         using var directory = new TemporaryDirectory();

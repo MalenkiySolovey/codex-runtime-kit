@@ -18,7 +18,7 @@ const startField = 'codex_runtime_kit.draft_start';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConnectionPicker = true, useScopeRegistry = false,
-  rendererUrl = 'app://-/index.html', scopeProviderDepth = 0 } = {}) {
+  rendererUrl = 'app://-/index.html', scopeProviderDepth = 0, directScopeLookup = false } = {}) {
   let focused;
   function element(tag) {
     const listeners = new Map();
@@ -117,14 +117,15 @@ function setup(lang = 'en', { initialDraft, manager, queryClient, showGlobalConn
   const runtimeEntry = '/assets/348410.edd33fd3e8.js';
   const source = script.replace(entrySlot, JSON.stringify(runtimeEntry))
     .replace('/* CODEX_MANAGED_PROFILES_SCOPE_REGISTRY */ false', JSON.stringify(useScopeRegistry))
+    .replace('/* CODEX_MANAGED_PROFILES_DIRECT_SCOPE_LOOKUP */ false', JSON.stringify(directScopeLookup))
     .replace('import(runtimeEntry)', 'loadNativeModules(runtimeEntry)');
   const loadNativeModules = async entry => {
     assert.equal(entry, runtimeEntry);
     return { __webpack_require__: module => {
       if (module === 'bB0J' && !useScopeRegistry) return { lv: () => ({ scope }) };
       if (useScopeRegistry && module === 'OWtl') return { u: appScope };
-      if (useScopeRegistry && module === 'wcOc') return { Rf: registry };
-      if (useScopeRegistry && module === 'oRPZ') return {
+      if (useScopeRegistry && module === 'wcOc') return directScopeLookup ? { R: registry } : { Rf: registry };
+      if (useScopeRegistry && !directScopeLookup && module === 'oRPZ') return {
         iP: (value, token) => {
           assert.equal(value, chain);
           assert.equal(token, appScope);
@@ -201,6 +202,16 @@ test('the draft adapter preserves the native receiver for ordinary client method
   assert.equal(client.fixed, own);
   assert.equal(client.constructor, NativeClient);
   ui.cleanup();
+  assert.equal(manager.forHost('local'), local);
+});
+
+test('binds the qualified direct app scope without the removed helper', async () => {
+  const local = { startConversation() {} };
+  const manager = { forHost: () => local };
+  const view = setup('en', { manager, useScopeRegistry: true, directScopeLookup: true });
+  await flush();
+  assert.notEqual(manager.forHost('local'), local);
+  view.cleanup();
   assert.equal(manager.forHost('local'), local);
 });
 

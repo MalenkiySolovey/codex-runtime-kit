@@ -19,7 +19,8 @@ public sealed class CodexDesktopManagedProfileAttachment
     private const string ExtensionId = "ccc.managed-profiles";
     private const string RuntimeEntrySlot = "/* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null";
     private const string ScopeRegistrySlot = "/* CODEX_MANAGED_PROFILES_SCOPE_REGISTRY */ false";
-    internal const string TemplateSha256 = "355E0521DE1FA31D37ABF723A9B6837C130035D0735AE951FABDF6410370FF08";
+    private const string DirectScopeLookupSlot = "/* CODEX_MANAGED_PROFILES_DIRECT_SCOPE_LOOKUP */ false";
+    internal const string TemplateSha256 = "C58C57E4FFB57FD31AE3C4E5ECA4D8446272F2F5D5B753E7E59A35324CD45E64";
     internal const string ResourceName = "Codex.RuntimeKit.Desktop.Extensions.CodexDesktopManagedProfiles.js";
     private const string ActionUnavailable = "The selected profile action is unavailable.";
     private const int PageSize = 32;
@@ -48,10 +49,12 @@ public sealed class CodexDesktopManagedProfileAttachment
         var template = (await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).ReplaceLineEndings("\n");
         if (CodexDesktopExtensionHost.ComputeSha256(template) != TemplateSha256 ||
             !template.Contains(RuntimeEntrySlot, StringComparison.Ordinal) ||
-            !template.Contains(ScopeRegistrySlot, StringComparison.Ordinal))
+            !template.Contains(ScopeRegistrySlot, StringComparison.Ordinal) ||
+            !template.Contains(DirectScopeLookupSlot, StringComparison.Ordinal))
             return new(CodexDesktopExtensionResultState.Rejected, "desktop.managed-profiles.resource-unverified");
         var source = template.Replace(RuntimeEntrySlot, JsonSerializer.Serialize(recipe.ManagedProfilesRuntimeEntry), StringComparison.Ordinal)
-            .Replace(ScopeRegistrySlot, JsonSerializer.Serialize(recipe.UsesComposerScopeRegistry), StringComparison.Ordinal);
+            .Replace(ScopeRegistrySlot, JsonSerializer.Serialize(recipe.UsesComposerScopeRegistry), StringComparison.Ordinal)
+            .Replace(DirectScopeLookupSlot, JsonSerializer.Serialize(recipe.UsesDirectComposerScopeLookup), StringComparison.Ordinal);
         var package = new CodexDesktopExtensionPackage(
             ExtensionId, new(1, 4), installation.Version, installation.Version,
             CodexDesktopExtensionHost.ComputeSha256(source), source)

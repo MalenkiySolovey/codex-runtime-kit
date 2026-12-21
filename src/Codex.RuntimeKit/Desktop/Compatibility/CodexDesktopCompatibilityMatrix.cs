@@ -15,7 +15,8 @@ public enum CodexDesktopCompatibilityState
 internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string CliSha256, string AppArchiveSha256,
     string ManagedProfilesRuntimeEntry, string? WebviewArchiveSha256 = null, bool HasBrowserToolConfig = false,
     bool HasComposerFeatureConfig = false, bool UsesComposerScopeRegistry = false,
-    bool DiscardStableComposerGuardianFlags = false)
+    bool DiscardStableComposerGuardianFlags = false, bool UsesDirectComposerScopeLookup = false,
+    bool HasDesktopContextDefaults = false)
 {
     private static readonly Version Baseline = new(26, 1120, 6357, 0);
     private static readonly Version PreviousSplitRenderer = new(26, 1123, 12889, 0);
@@ -24,6 +25,7 @@ internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string 
     private static readonly Version DecemberScopeRegistryStore = new(26, 1209, 2433, 0);
     private static readonly Version DecemberStableStore = new(26, 1209, 2770, 0);
     private static readonly Version DecemberUpdatedStore = new(26, 1209, 5187, 0);
+    private static readonly Version DecemberCurrentStore = new(26, 1215, 5372, 0);
     private static readonly CodexManagedDesktopRecipe BaselineRecipe = new(
         CodexMultiplexerProtocol.NativeVersion, "2A1EC3F1DD463FD30224BE4C0C67D3FE83D3D863A3D7539CCAD366952436D2AA",
         "C524092E7DF40F372081771FE2AFE1B2FDF4920C6DF014C5432B4517A5330BA0", "/assets/348410.f0081c7d18.js");
@@ -52,6 +54,13 @@ internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string 
         "89BEE22FAC860B7A7787EFC288BFEC858D3CAF77169564DD3026C7862768825D", HasBrowserToolConfig: true,
         HasComposerFeatureConfig: true, UsesComposerScopeRegistry: true, DiscardStableComposerGuardianFlags: true);
 
+    private static readonly CodexManagedDesktopRecipe DecemberCurrentStoreRecipe = new(
+        "0.179.0-alpha.5.1", "EEC68E349BE489DAE916A63C8D63DED1E5ED4467D8938672F48FD8FCD3F47E57",
+        "83F774A7BC1EB313BE2F8DEC21DE074DB609AB1BC94E135EEE051F835CC5F9C8", "/assets/348410.0ea93ce533.js",
+        "6E35AEFC789FD237D673A0595678EF013EF811476694528D4576F9E2FD89DB09", HasBrowserToolConfig: true,
+        UsesComposerScopeRegistry: true,
+        UsesDirectComposerScopeLookup: true, HasDesktopContextDefaults: true);
+
     internal static CodexManagedDesktopRecipe? For(Version? desktopVersion)
     {
         if (desktopVersion == Baseline) return BaselineRecipe;
@@ -59,7 +68,8 @@ internal sealed record CodexManagedDesktopRecipe(string ProtocolVersion, string 
         if (desktopVersion == DecemberStore) return DecemberStoreRecipe;
         if (desktopVersion == DecemberScopeRegistryStore) return DecemberScopeRegistryStoreRecipe;
         if (desktopVersion == DecemberStableStore) return DecemberStableStoreRecipe;
-        return desktopVersion == DecemberUpdatedStore ? DecemberUpdatedStoreRecipe : null;
+        if (desktopVersion == DecemberUpdatedStore) return DecemberUpdatedStoreRecipe;
+        return desktopVersion == DecemberCurrentStore ? DecemberCurrentStoreRecipe : null;
     }
 
     internal static string RendererArchiveName(Version desktopVersion) =>

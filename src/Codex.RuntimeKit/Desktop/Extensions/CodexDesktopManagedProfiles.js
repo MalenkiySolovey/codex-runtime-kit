@@ -7,6 +7,7 @@
   const draftStartField = 'codex_runtime_kit.draft_start';
   const runtimeEntry = /* CODEX_MANAGED_PROFILES_RUNTIME_ENTRY */ null;
   const usesScopeRegistry = /* CODEX_MANAGED_PROFILES_SCOPE_REGISTRY */ false;
+  const usesDirectScopeLookup = /* CODEX_MANAGED_PROFILES_DIRECT_SCOPE_LOOKUP */ false;
   const draftPrefix = 'client-new-thread:';
   const isWorkPage = () => location.href === 'app://-/index.html' ||
     location.href === 'app://-/index.html?restoreLastRoute=1';
@@ -70,12 +71,11 @@
     const editor = one('main [data-codex-composer][contenteditable]');
     const root = fiber(editor);
     const appScope = require('OWtl').u;
-    const { Rf: registry } = require('wcOc');
+    const registry = require('wcOc')[usesDirectScopeLookup ? 'R' : 'Rf'];
     const contexts = findContext(root, registry);
     const chain = contexts instanceof Map ? findContext(root, contexts.get(appScope.id)) : null;
     if (!(chain instanceof Map) || !chain.has(appScope.id)) return null;
-    const { iP: findInstance } = require('oRPZ');
-    const instance = findInstance(chain, appScope);
+    const instance = usesDirectScopeLookup ? chain.get(appScope.id) : require('oRPZ').iP(chain, appScope);
     if (!instance) return null;
 
     // A native scope context exposes the manager and query client. Require it to resolve

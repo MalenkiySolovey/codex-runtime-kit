@@ -9,7 +9,8 @@ namespace Codex.RuntimeKit.Desktop.Lifecycle;
 /// <summary>Admits one profile's native threads on an owned Desktop connection.</summary>
 internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, CodexProfileRevision revision,
     string providerId, string? defaultModel, Guid workerId, bool multiplexed = false, bool hasBrowserToolConfig = false,
-    bool hasComposerFeatureConfig = false, bool discardStableComposerGuardianFlags = false) : IDisposable
+    bool hasComposerFeatureConfig = false, bool discardStableComposerGuardianFlags = false,
+    bool hasDesktopContextDefaults = false) : IDisposable
 {
     internal enum Admission
     {
@@ -321,6 +322,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
         "mcp_servers.cua_repl" or "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled_tools" or
         "apps.connector_openai_pages.tools" or "features.request_permissions_tool" ||
         hasBrowserToolConfig && property is { Name: "mcp_servers.node_repl", Value.ValueKind: JsonValueKind.Object } ||
+        // The newer host can use the legacy key for the same worker-owned tool policy.
+        hasDesktopContextDefaults && property is { Name: "mcp_servers.codex_app.enabled_tools", Value.ValueKind: JsonValueKind.Array } ||
         // Store 26.1209.2770 supplies these booleans even without a user-selected override.
         // Strip them like the other Desktop approval hints: the worker owns the effective policy.
         discardStableComposerGuardianFlags && property is
@@ -384,6 +387,8 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
                 return Admission.ConfigurationOverride;
             }
             if (IsDesktopPolicyOverride(property) || IsNativeComposerFeature(property)) continue;
+            if (hasDesktopContextDefaults && property is { Name: "include_environment_context_time", Value.ValueKind: JsonValueKind.False })
+                continue;
             // Preserve native connector opt-outs without granting any connector or tool permissions.
             if (hasBrowserToolConfig && property is
                 {
@@ -421,6 +426,7 @@ internal sealed class CodexDesktopThreadScope(CodexThreadBindings bindings, Code
             ConfiguredEffort or "model" or "model_provider" or "model_catalog_json" or "review_model" or
             "approval_policy" or "approvals_reviewer" or "sandbox_mode" or "sandbox_workspace_write" or
             "windows.sandbox" or "service_tier" or "web_search" or "cwd" or "default_permissions" or
+            "include_environment_context_time" or "mcp_servers.codex_app.enabled_tools" or
             "features.executor_capability_discovery_v2" or "features.current_time_reminder.enabled" or
             "features.goals" or "features.multi_agent" or "features.multi_agent_v2.wait_agent_enabled" or
             "features.guardian_audio_transcription" or "features.guardian_denial_reconsideration" or
